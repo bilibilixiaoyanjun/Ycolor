@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 三色叠加的「调色轮」图标，与桌面端的深色风格一致。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M42,34 A17,17 0 1 0 42,68 A17,17 0 1 0 42,34 Z"
+        android:fillColor="#E2564F"
+        android:fillAlpha="0.88" />
+    <path
+        android:pathData="M66,34 A17,17 0 1 0 66,68 A17,17 0 1 0 66,34 Z"
+        android:fillColor="#5BC46E"
+        android:fillAlpha="0.88" />
+    <path
+        android:pathData="M54,47 A17,17 0 1 0 54,81 A17,17 0 1 0 54,47 Z"
+        android:fillColor="#4A80E8"
+        android:fillAlpha="0.88" />
+</vector>

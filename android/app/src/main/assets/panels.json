@@ -1,0 +1,608 @@
+{
+  "version": 1,
+  "panels": [
+    {
+      "title": "基础",
+      "controls": [
+        {
+          "key": "basic.temp",
+          "label": "色温",
+          "min": 2000.0,
+          "max": 50000.0,
+          "step": 50.0,
+          "default": 6500.0
+        },
+        {
+          "key": "basic.tint",
+          "label": "色调",
+          "min": -150.0,
+          "max": 150.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.exposure",
+          "label": "曝光",
+          "min": -5.0,
+          "max": 5.0,
+          "step": 0.05,
+          "default": 0.0
+        },
+        {
+          "key": "basic.contrast",
+          "label": "对比度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.highlights",
+          "label": "高光",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.shadows",
+          "label": "阴影",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.whites",
+          "label": "白色",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.blacks",
+          "label": "黑色",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.texture",
+          "label": "纹理",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.clarity",
+          "label": "清晰度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.dehaze",
+          "label": "去朦胧",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.vibrance",
+          "label": "鲜艳度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "basic.saturation",
+          "label": "饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "title": "HSL",
+      "controls": [
+        {
+          "key": "hsl.red.hue",
+          "label": "红 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.red.saturation",
+          "label": "红 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.red.luminance",
+          "label": "红 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.orange.hue",
+          "label": "橙 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.orange.saturation",
+          "label": "橙 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.orange.luminance",
+          "label": "橙 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.yellow.hue",
+          "label": "黄 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.yellow.saturation",
+          "label": "黄 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.yellow.luminance",
+          "label": "黄 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.green.hue",
+          "label": "绿 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.green.saturation",
+          "label": "绿 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.green.luminance",
+          "label": "绿 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.aqua.hue",
+          "label": "浅绿 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.aqua.saturation",
+          "label": "浅绿 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.aqua.luminance",
+          "label": "浅绿 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.blue.hue",
+          "label": "蓝 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.blue.saturation",
+          "label": "蓝 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.blue.luminance",
+          "label": "蓝 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.purple.hue",
+          "label": "紫 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.purple.saturation",
+          "label": "紫 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.purple.luminance",
+          "label": "紫 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.magenta.hue",
+          "label": "品红 色相",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.magenta.saturation",
+          "label": "品红 饱和度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "hsl.magenta.luminance",
+          "label": "品红 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "title": "色调曲线",
+      "controls": [
+        {
+          "key": "curve.shadow",
+          "label": "阴影",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "curve.dark",
+          "label": "暗调",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "curve.light",
+          "label": "亮调",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "curve.highlight",
+          "label": "高光",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "title": "颜色分级",
+      "controls": [
+        {
+          "key": "grading.shadows.hue",
+          "label": "阴影 色相",
+          "min": 0.0,
+          "max": 360.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.shadows.saturation",
+          "label": "阴影 饱和度",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.shadows.luminance",
+          "label": "阴影 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.midtones.hue",
+          "label": "中间调 色相",
+          "min": 0.0,
+          "max": 360.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.midtones.saturation",
+          "label": "中间调 饱和度",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.midtones.luminance",
+          "label": "中间调 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.highlights.hue",
+          "label": "高光 色相",
+          "min": 0.0,
+          "max": 360.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.highlights.saturation",
+          "label": "高光 饱和度",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.highlights.luminance",
+          "label": "高光 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.global.hue",
+          "label": "全局 色相",
+          "min": 0.0,
+          "max": 360.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.global.saturation",
+          "label": "全局 饱和度",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.global.luminance",
+          "label": "全局 明度",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.blending",
+          "label": "混合",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "grading.balance",
+          "label": "平衡",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "title": "细节",
+      "controls": [
+        {
+          "key": "detail.sharpen_amount",
+          "label": "锐化量",
+          "min": 0.0,
+          "max": 150.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "detail.sharpen_radius",
+          "label": "锐化半径",
+          "min": 0.5,
+          "max": 3.0,
+          "step": 0.1,
+          "default": 0.0
+        },
+        {
+          "key": "detail.sharpen_detail",
+          "label": "锐化细节",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "detail.sharpen_masking",
+          "label": "锐化蒙版",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "detail.noise_luminance",
+          "label": "明亮度降噪",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "detail.noise_luminance_detail",
+          "label": "明亮度细节",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "detail.noise_color",
+          "label": "颜色降噪",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "detail.noise_color_detail",
+          "label": "颜色细节",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "title": "效果",
+      "controls": [
+        {
+          "key": "effects.grain_amount",
+          "label": "颗粒量",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "effects.grain_size",
+          "label": "颗粒大小",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "effects.grain_roughness",
+          "label": "颗粒粗糙度",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "effects.vignette_amount",
+          "label": "暗角量",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "effects.vignette_midpoint",
+          "label": "暗角中点",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "effects.vignette_feather",
+          "label": "暗角羽化",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        },
+        {
+          "key": "effects.vignette_highlights",
+          "label": "暗角高光保护",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "title": "LUT",
+      "controls": [
+        {
+          "key": "lut.strength",
+          "label": "强度",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chroma-color",
+    "crates/chroma-gpu",
+    "crates/chroma-ui",
+    "crates/chroma-cli",
+    "crates/chroma-media",
+    "crates/chroma-app",
+    "crates/chroma-android",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# OpenColorIO 的纯 Rust 实现只按 msvc / linux-gnu 两个参考平台做 cfg 校验。
+# 本地副本仅放宽这些平台判断（Windows GNU 同样使用 UCRT），其余代码未改动。
+[patch.crates-io]
+opencolorio-rs-ops = { path = "vendor/opencolorio-rs-ops" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

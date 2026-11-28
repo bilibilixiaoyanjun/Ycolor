@@ -1,0 +1,935 @@
+//! wgpu 渲染后端。
+//!
+//! 与 `chroma-color` 的 CPU 参考实现共享同一份参数模型（`GradeParams`），
+//! 逐像素链路放在 WGSL 里，目标是与 CPU 结果在浮点误差内一致。
+//!
+//! 当前覆盖：白平衡（CPU 预乘）、曝光、对比度、高光/阴影/白/黑、
+//! 鲜艳度/饱和度、曲线、HSL、颜色分级、颗粒、暗角。
+//! 空间类（纹理/清晰度/去朦胧/锐化/降噪）与局部调整仍需后续多趟 pass。
+
+use chroma_color::color::wb_gains;
+use chroma_color::curves::CurveSet;
+use chroma_color::mask::Mask;
+use chroma_color::{ops, GradeParams, Image};
+
+/// shader 中 `struct P` 的逐字节镜像：72 个 f32 = 288 字节。
+const UNIFORM_FLOATS: usize = 72;
+const LUT_N: usize = 4096;
+const LUT_CHANNELS: usize = 4;
+
+/// 单帧最多在 GPU 上叠加的局部蒙版数（与 shader 里 MAX_LOCALS 一致）。
+const MAX_GPU_LOCALS: usize = 8;
+/// 画笔蒙版的 dab 总数上限；超过就回退 CPU 渲染。
+const MAX_GPU_DABS: usize = 64;
+/// 每个局部蒙版占用的 vec4 数（与 shader 里 LOCAL_VECS 一致）。
+const LOCAL_VECS: usize = 6;
+/// locals 缓冲的 vec4 总数：1 个头 + 蒙版槽 + dab。
+const LOCALS_VECS: usize = 1 + MAX_GPU_LOCALS * LOCAL_VECS + MAX_GPU_DABS;
+
+pub struct Gpu {
+    device: std::sync::Arc<wgpu::Device>,
+    queue: std::sync::Arc<wgpu::Queue>,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    /// 视频预览专用：8bit 输出管线 + 按尺寸复用的纹理/缓冲。
+    pipeline8: wgpu::ComputePipeline,
+    layout8: wgpu::BindGroupLayout,
+    preview: std::sync::Mutex<Option<PreviewSlot>>,
+}
+
+/// 视频预览的一帧资源缓存，避免每帧重新创建纹理和缓冲。
+struct PreviewSlot {
+    size: (u32, u32),
+    src: wgpu::Texture,
+    dst: std::sync::Arc<wgpu::Texture>,
+    readback: wgpu::Buffer,
+    uniform: wgpu::Buffer,
+    lut: wgpu::Buffer,
+    /// 本帧生效的局部蒙版（逐帧重写，播放中读时间窗）。
+    locals: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    /// 回读时每行的字节数（按 256 对齐）。
+    padded: u32,
+    /// RGB8 → RGBA8 的暂存缓冲，逐帧复用，避免每帧重新分配几百 MB 的临时内存。
+    rgba: Vec<u8>,
+    /// 上一次上传的调色参数：参数没变就不重算 LUT、不重写 uniform。
+    /// 播放时参数通常整段不变，这一份缓存省掉每帧的 LUT 构建。
+    last_params: Option<GradeParams>,
+}
+
+impl Gpu {
+    /// 初始化适配器与设备；没有可用适配器时返回错误（调用方可据此跳过）。
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| "没有可用的 wgpu 适配器".to_string())?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("chroma-gpu"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        ))
+        .map_err(|e| format!("创建 wgpu 设备失败: {e}"))?;
+
+        Self::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+        )
+    }
+
+    /// 在已有的 `wgpu::Device` 上建管线。与 egui 共用同一个设备时用这个：
+    /// 调色结果可以直接留在显存里交给 egui 采样，省掉每帧回读。
+    pub fn from_device(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+    ) -> Result<Self, String> {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("grade.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("grade.wgsl").into()),
+        });
+
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("grade-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grade-layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("grade"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // 预览快路径：输出 Rgba8Unorm（shader 里做 sRGB 编码），只需 2MB 回读。
+        let layout8 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("grade-bgl-rgba8"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout8 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grade-layout-rgba8"),
+            bind_group_layouts: &[&layout8],
+            push_constant_ranges: &[],
+        });
+        let pipeline8 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("grade-rgba8"),
+            layout: Some(&pipeline_layout8),
+            module: &shader,
+            entry_point: "main_rgba8",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            layout,
+            pipeline8,
+            layout8,
+            preview: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// 在 GPU 上应用调色参数，返回线性光 RGB 结果。
+    pub fn grade(&self, img: &Image, p: &GradeParams) -> Result<Image, String> {
+        let (w, h) = (img.width, img.height);
+        if w == 0 || h == 0 {
+            return Ok(Image::new(w, h));
+        }
+
+        let uniform = pack_uniforms(p, w, h);
+        let lut = build_lut(p);
+
+        // 白平衡增益由 shader 应用（打包在 uniform 里），这里只做 RGBA 展开。
+        let mut pixels = vec![0f32; w * h * 4];
+        for (i, px) in img.data.iter().enumerate() {
+            let o = i * 4;
+            pixels[o] = px[0];
+            pixels[o + 1] = px[1];
+            pixels[o + 2] = px[2];
+            pixels[o + 3] = 1.0;
+        }
+
+        let extent = wgpu::Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        };
+
+        let src = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("grade-src"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&pixels),
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some((w * 16) as u32),
+                rows_per_image: Some(h as u32),
+            },
+            extent,
+        );
+
+        let dst = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("grade-dst"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grade-uniform"),
+            size: (UNIFORM_FLOATS * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&uniform_buf, 0, bytemuck::cast_slice(&uniform));
+
+        let lut_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grade-lut"),
+            size: (lut.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&lut_buf, 0, bytemuck::cast_slice(&lut));
+
+        // 这条链路不处理局部蒙版（调用方只在没有蒙版时才走 GPU），
+        // 但仍要绑一块合法的 locals 缓冲：头部计数为 0，shader 直接跳过。
+        let locals_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grade-locals"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grade-bg"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lut_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&dst_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: locals_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // copy_texture_to_buffer 要求每行按 256 字节对齐。
+        let unpadded = (w * 16) as u32;
+        let padded = unpadded.div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grade-readback"),
+            size: (padded as usize * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("grade-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("grade-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8) as u32, h.div_ceil(8) as u32, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &dst,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h as u32),
+                },
+            },
+            extent,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("读回通道断开: {e}"))?
+            .map_err(|e| format!("读回映射失败: {e}"))?;
+
+        let mut out = Image::new(w, h);
+        {
+            let mapped = slice.get_mapped_range();
+            let floats: &[f32] = bytemuck::cast_slice(&mapped);
+            for y in 0..h {
+                let row = y * (padded as usize / 4);
+                for x in 0..w {
+                    let o = row + x * 4;
+                    out.data[y * w + x] = [floats[o], floats[o + 1], floats[o + 2]];
+                }
+            }
+        }
+        readback.unmap();
+        Ok(out)
+    }
+
+    /// 视频预览专用：直接吃 8bit RGB 帧，返回可直接上屏的 RGBA8（sRGB）。
+    ///
+    /// 和 [`Self::grade`] 的区别：纹理/缓冲按尺寸复用、进出都是 8bit，
+    /// 540p 下单帧只要几毫秒，够 60fps 播放。
+    pub fn grade_preview(
+        &self,
+        rgb8: &[u8],
+        w: usize,
+        h: usize,
+        p: &GradeParams,
+        time: Option<f64>,
+    ) -> Result<Vec<u8>, String> {
+        self.encode_preview(rgb8, w, h, p, time)?;
+        self.read_preview(w, h)
+    }
+
+    /// 视频预览快路径：调色结果留在显存里，返回可以直接采样的纹理。
+    ///
+    /// 与 [`Self::grade_preview`] 相比少一段回读 CPU 的往返，播放时每帧省几毫秒。
+    pub fn grade_preview_texture(
+        &self,
+        rgb8: &[u8],
+        w: usize,
+        h: usize,
+        p: &GradeParams,
+        time: Option<f64>,
+    ) -> Result<std::sync::Arc<wgpu::Texture>, String> {
+        self.encode_preview(rgb8, w, h, p, time)
+    }
+
+    /// 把预览纹理拷回 CPU（暂停时算直方图用）。
+    ///
+    /// 播放中不要调用：`poll(Wait)` 会停下来等 GPU 跑完。
+    pub fn read_preview(&self, w: usize, h: usize) -> Result<Vec<u8>, String> {
+        let mut slot = self
+            .preview
+            .lock()
+            .map_err(|_| "预览资源锁被污染".to_string())?;
+        let s = slot.as_mut().ok_or_else(|| "预览纹理还没创建".to_string())?;
+        if s.size != (w as u32, h as u32) {
+            return Err("预览纹理尺寸不匹配".to_string());
+        }
+        let extent = wgpu::Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("preview-readback-encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &s.dst,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &s.readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(s.padded),
+                    rows_per_image: Some(h as u32),
+                },
+            },
+            extent,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("读回通道断开: {e}"))?
+            .map_err(|e| format!("读回映射失败: {e}"))?;
+
+        let mut out = Vec::with_capacity(w * h * 4);
+        {
+            let mapped = slice.get_mapped_range();
+            let row = w * 4;
+            if s.padded as usize == row {
+                // 行宽本来就对齐（1280 / 1920 等常见宽度）：一次整块拷贝最省。
+                out.extend_from_slice(&mapped[..row * h]);
+            } else {
+                for y in 0..h {
+                    let off = y * s.padded as usize;
+                    out.extend_from_slice(&mapped[off..off + row]);
+                }
+            }
+        }
+        s.readback.unmap();
+        Ok(out)
+    }
+
+    /// 上传一帧 8bit RGB、写参数、跑调色 pass；结果留在 `dst` 纹理里。
+    fn encode_preview(
+        &self,
+        rgb8: &[u8],
+        w: usize,
+        h: usize,
+        p: &GradeParams,
+        time: Option<f64>,
+    ) -> Result<std::sync::Arc<wgpu::Texture>, String> {
+        let need = w * h * 3;
+        if w == 0 || h == 0 || rgb8.len() < need {
+            return Err("预览帧数据不完整".to_string());
+        }
+        let (wu, hu) = (w as u32, h as u32);
+        let extent = wgpu::Extent3d {
+            width: wu,
+            height: hu,
+            depth_or_array_layers: 1,
+        };
+
+        let mut slot = self
+            .preview
+            .lock()
+            .map_err(|_| "预览资源锁被污染".to_string())?;
+        if slot.as_ref().map(|s| s.size) != Some((wu, hu)) {
+            *slot = Some(self.create_preview_slot(wu, hu));
+        }
+        let s = slot.as_mut().unwrap();
+
+        // RGB8 → RGBA8：保留 sRGB 原值，解码放在 shader 里做。
+        // 复用同一份缓冲并按 4 像素展开写，避免逐像素扩展时的向量扩容与边界检查。
+        let rgba = &mut s.rgba;
+        let out_len = w * h * 4;
+        rgba.clear();
+        rgba.resize(out_len, 255);
+        let groups = need / 12;
+        for (src, dst) in rgb8[..groups * 12]
+            .chunks_exact(12)
+            .zip(rgba.chunks_exact_mut(16))
+        {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[4] = src[3];
+            dst[5] = src[4];
+            dst[6] = src[5];
+            dst[8] = src[6];
+            dst[9] = src[7];
+            dst[10] = src[8];
+            dst[12] = src[9];
+            dst[13] = src[10];
+            dst[14] = src[11];
+        }
+        // 结尾不足 4 像素的零头单独补一遍。
+        for (i, src) in rgb8[groups * 12..need].chunks_exact(3).enumerate() {
+            let o = (groups * 4 + i) * 4;
+            rgba[o] = src[0];
+            rgba[o + 1] = src[1];
+            rgba[o + 2] = src[2];
+        }
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &s.src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba.as_slice(),
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some((w * 4) as u32),
+                rows_per_image: Some(hu),
+            },
+            extent,
+        );
+
+        // 参数没变（播放中的常态）就不必每帧重建 LUT、重写 uniform。
+        if s.last_params.as_ref() != Some(p) {
+            let mut uni = pack_uniforms(p, w, h);
+            // FLAG_SRGB_IN：告诉 shader 输入是 8bit sRGB 原值。
+            uni[34] += 8.0;
+            self.queue
+                .write_buffer(&s.uniform, 0, bytemuck::cast_slice(&uni));
+            let lut = build_lut(p);
+            self.queue
+                .write_buffer(&s.lut, 0, bytemuck::cast_slice(&lut));
+            s.last_params = Some(p.clone());
+        }
+
+        // 局部蒙版按时间窗生效，逐帧重写（1.8KB，开销可忽略）。
+        let locals = pack_locals(p, time);
+        self.queue
+            .write_buffer(&s.locals, 0, bytemuck::cast_slice(&locals));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("preview-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("preview-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline8);
+            pass.set_bind_group(0, &s.bind, &[]);
+            pass.dispatch_workgroups(wu.div_ceil(8), hu.div_ceil(8), 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(s.dst.clone())
+    }
+
+    fn create_preview_slot(&self, w: u32, h: u32) -> PreviewSlot {
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let src = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview-src"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dst = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview-dst"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            // TEXTURE_BINDING：快路径直接把这块纹理交给 egui 采样，不回读。
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            // shader 写进来的是 sRGB 原值；egui 采样时按 sRGB 纹理解开，
+            // 才能和它自己的贴图走同一条颜色链路（否则会二次提亮、看起来过曝）。
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        });
+        let padded = (w * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-readback"),
+            size: padded as u64 * h as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-uniform"),
+            size: (UNIFORM_FLOATS * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lut = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-lut"),
+            size: (LUT_N * LUT_CHANNELS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let locals = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-locals"),
+            size: (LOCALS_VECS * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview-bg"),
+            layout: &self.layout8,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lut.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&dst_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: locals.as_entire_binding(),
+                },
+            ],
+        });
+        PreviewSlot {
+            size: (w, h),
+            src,
+            dst: std::sync::Arc::new(dst),
+            readback,
+            uniform,
+            lut,
+            locals,
+            bind,
+            padded,
+            rgba: Vec::new(),
+            last_params: None,
+        }
+    }
+}
+
+/// 工程里的局部蒙版能否完全交给 GPU 计算。
+///
+/// 线性 / 径向 / 画笔蒙版都能在 shader 里逐像素求权重；
+/// 栅格蒙版和含空间类修正（纹理/清晰度/去朦胧/锐化）的蒙版仍需 CPU。
+pub fn locals_supported(p: &GradeParams) -> bool {
+    let mut used = 0usize;
+    let mut dabs = 0usize;
+    for adj in &p.local {
+        if adj.correction.is_identity() {
+            continue;
+        }
+        let c = &adj.correction;
+        if c.texture != 0.0 || c.clarity != 0.0 || c.dehaze != 0.0 || c.sharpness != 0.0 {
+            return false;
+        }
+        match &adj.mask {
+            Mask::Linear { .. } | Mask::Radial { .. } => {}
+            Mask::Brush { dabs: list, .. } => dabs += list.len(),
+            Mask::Raster { .. } => return false,
+        }
+        used += 1;
+    }
+    used <= MAX_GPU_LOCALS && dabs <= MAX_GPU_DABS
+}
+
+/// 把本帧生效的局部蒙版打包进 locals 缓冲（vec4 对齐，布局见 grade.wgsl）。
+///
+/// 时间窗会随播放推进变化，所以这里按帧重算，不做参数缓存。
+fn pack_locals(p: &GradeParams, time: Option<f64>) -> Vec<f32> {
+    let mut data = vec![0f32; LOCALS_VECS * 4];
+    let mut n = 0usize;
+    let mut dab_at = 1 + MAX_GPU_LOCALS * LOCAL_VECS;
+    for adj in &p.local {
+        if adj.correction.is_identity() || !adj.active_at(time) || n >= MAX_GPU_LOCALS {
+            continue;
+        }
+        let base = (1 + n * LOCAL_VECS) * 4;
+        let c = &adj.correction;
+        let (kind, invert, p1, p2) = match &adj.mask {
+            Mask::Linear {
+                x0,
+                y0,
+                x1,
+                y1,
+                invert,
+            } => (0, *invert, [*x0, *y0, *x1, *y1], [0.0f32; 4]),
+            Mask::Radial {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle_deg,
+                feather,
+                invert,
+            } => (
+                1,
+                *invert,
+                [*cx, *cy, *rx, *ry],
+                [-angle_deg.to_radians(), *feather, 0.0, 0.0],
+            ),
+            Mask::Brush { dabs, invert } => {
+                let start = dab_at - (1 + MAX_GPU_LOCALS * LOCAL_VECS);
+                for (i, d) in dabs.iter().enumerate() {
+                    let o = (dab_at + i) * 4;
+                    if o + 4 > data.len() {
+                        break;
+                    }
+                    data[o] = d.x;
+                    data[o + 1] = d.y;
+                    data[o + 2] = d.radius;
+                    // 负值表示橡皮擦，shader 里据此改走乘法衰减。
+                    data[o + 3] = if d.erase { -d.flow } else { d.flow };
+                }
+                dab_at += dabs.len();
+                (
+                    2,
+                    *invert,
+                    [0.0; 4],
+                    [start as f32, dabs.len() as f32, 0.0, 0.0],
+                )
+            }
+            Mask::Raster { .. } => continue,
+        };
+        let g = ops::correction_wb_gains(c);
+        data[base] = kind as f32;
+        data[base + 1] = if invert { 1.0 } else { 0.0 };
+        data[base + 4..base + 8].copy_from_slice(&p1);
+        data[base + 8..base + 12].copy_from_slice(&p2);
+        data[base + 12] = g[0];
+        data[base + 13] = g[1];
+        data[base + 14] = g[2];
+        data[base + 15] = c.exposure;
+        data[base + 16] = c.contrast;
+        data[base + 17] = c.highlights;
+        data[base + 18] = c.shadows;
+        data[base + 19] = c.whites;
+        data[base + 20] = c.blacks;
+        data[base + 21] = c.saturation;
+        n += 1;
+    }
+    data[0] = n as f32;
+    data
+}
+
+/// 把参数打包成 `struct P` 的 72 个 f32。
+fn pack_uniforms(p: &GradeParams, w: usize, h: usize) -> [f32; UNIFORM_FLOATS] {
+    let b = &p.basic;
+    let fx = &p.effects;
+    let mut v = [0f32; UNIFORM_FLOATS];
+    v[0] = b.temp;
+    v[1] = b.tint;
+    v[2] = b.exposure;
+    v[3] = b.contrast;
+    v[4] = b.highlights;
+    v[5] = b.shadows;
+    v[6] = b.whites;
+    v[7] = b.blacks;
+    v[8] = b.texture;
+    v[9] = b.clarity;
+    v[10] = b.dehaze;
+    v[11] = b.vibrance;
+    v[12] = b.saturation;
+    v[13] = fx.grain_amount;
+    v[14] = fx.grain_size;
+    v[15] = fx.grain_roughness;
+    v[16] = fx.vignette_amount / 100.0;
+    v[17] = fx.vignette_midpoint;
+    v[18] = fx.vignette_feather / 100.0;
+    v[19] = fx.vignette_highlights / 100.0;
+
+    let wheels = [&p.grading.shadows, &p.grading.midtones, &p.grading.highlights];
+    for (i, wh) in wheels.iter().enumerate() {
+        let o = 20 + i * 4;
+        v[o] = wh.hue;
+        v[o + 1] = wh.saturation;
+        v[o + 2] = wh.luminance;
+    }
+
+    let mut flags = 0u32;
+    if !p.curve.is_identity() {
+        flags |= 4;
+    }
+    if !p.hsl.is_identity() {
+        flags |= 1;
+    }
+    if !p.grading.is_identity() {
+        flags |= 2;
+    }
+    v[32] = p.grading.blending;
+    v[33] = p.grading.balance;
+    v[34] = flags as f32;
+    v[35] = w as f32;
+    v[36] = h as f32;
+    v[37] = p.grading.global.hue;
+    v[38] = p.grading.global.saturation;
+    v[39] = p.grading.global.luminance;
+
+    // 白平衡增益借用三个色轮的 padding 位，shader 在线性空间里相乘。
+    let gains = wb_gains(b.temp, b.tint);
+    v[23] = gains[0];
+    v[27] = gains[1];
+    v[31] = gains[2];
+
+    for (i, band) in p.hsl.bands().iter().enumerate() {
+        let o = 40 + i * 4;
+        v[o] = band.hue;
+        v[o + 1] = band.saturation;
+        v[o + 2] = band.luminance;
+    }
+
+    v
+}
+
+/// 4 通道 × 4096 采样的曲线 LUT（第 4 通道留空，仅占位对齐）。
+fn build_lut(p: &GradeParams) -> Vec<f32> {
+    let curves = CurveSet::build(&p.curve);
+    let mut lut = vec![0f32; LUT_N * LUT_CHANNELS];
+    for ch in 0..3 {
+        for i in 0..LUT_N {
+            let x = i as f32 / (LUT_N - 1) as f32;
+            lut[ch * LUT_N + i] = curves.eval(x, ch);
+        }
+    }
+    lut
+}

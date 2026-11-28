@@ -1,0 +1,12 @@
+[package]
+name = "chroma-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wgpu 渲染后端：与 chroma-color 的 CPU 参考管线逐像素对齐"
+
+[dependencies]
+chroma-color = { path = "../chroma-color" }
+wgpu = "22"
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }

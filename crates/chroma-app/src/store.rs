@@ -1,0 +1,244 @@
+//! 本地数据目录：预设素材库与项目列表都落在 `%APPDATA%\Chroma` 下。
+//!
+//! - `presets/`：导入过的 Chroma `.json` / Lightroom `.xmp` 预设原文件。
+//!   目录本身就是素材库，每次启动扫描一遍即可，不需要额外的索引文件。
+//! - `projects/<id>.json`：一个项目一个文件，包含项目名、素材库路径与时间轴。
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use chroma_media::Project;
+use serde::{Deserialize, Serialize};
+
+/// 应用数据根目录，不存在时自动创建。
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("Chroma");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn sub_dir(name: &str) -> PathBuf {
+    let dir = data_dir().join(name);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn presets_dir() -> PathBuf {
+    sub_dir("presets")
+}
+
+pub fn projects_dir() -> PathBuf {
+    sub_dir("projects")
+}
+
+/// 素材库里的一条预设。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPreset {
+    pub name: String,
+    pub path: PathBuf,
+    /// true = Lightroom `.xmp`，false = Chroma `.json`。
+    pub lr: bool,
+}
+
+fn file_ext(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// 扫描预设目录（按名称排序）。
+pub fn list_presets() -> Vec<SavedPreset> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(presets_dir()) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let lr = match file_ext(&path).as_str() {
+            "xmp" => true,
+            "json" => false,
+            _ => continue,
+        };
+        let name = file_stem(&path);
+        if name.is_empty() {
+            continue;
+        }
+        out.push(SavedPreset { name, path, lr });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// 把外部预设拷进素材库；同名文件直接覆盖。返回入库后的条目。
+pub fn import_preset(src: &Path) -> Result<SavedPreset, String> {
+    let lr = match file_ext(src).as_str() {
+        "xmp" => true,
+        "json" => false,
+        _ => return Err("只支持 .json / .xmp 预设".to_string()),
+    };
+    let name = file_stem(src);
+    if name.is_empty() {
+        return Err("预设文件名是空的".to_string());
+    }
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| "预设路径无效".to_string())?
+        .to_owned();
+    let dst = presets_dir().join(file_name);
+    if src != dst {
+        std::fs::copy(src, &dst).map_err(|e| format!("复制预设失败：{e}"))?;
+    }
+    Ok(SavedPreset {
+        name,
+        path: dst,
+        lr,
+    })
+}
+
+pub fn delete_preset(preset: &SavedPreset) {
+    let _ = std::fs::remove_file(&preset.path);
+}
+
+/// 一个项目文件的内容。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectFile {
+    pub name: String,
+    /// 素材库：导入过的视频/图片路径（从时间轴删掉也保留在这里）。
+    pub media: Vec<String>,
+    pub project: Project,
+}
+
+/// 首页列表用的一行摘要。
+#[derive(Clone, Debug)]
+pub struct ProjectEntry {
+    pub id: String,
+    pub name: String,
+    pub clips: usize,
+    pub media: usize,
+    /// 最后修改时间（毫秒时间戳，0 = 未知）。
+    pub modified: u128,
+}
+
+fn project_path(id: &str) -> PathBuf {
+    projects_dir().join(format!("{id}.json"))
+}
+
+fn modified_ms(path: &Path) -> u128 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// 扫描项目目录，最近修改的排在前面。
+pub fn list_projects() -> Vec<ProjectEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(projects_dir()) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if file_ext(&path) != "json" {
+            continue;
+        }
+        let id = file_stem(&path);
+        if id.is_empty() {
+            continue;
+        }
+        let project = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<ProjectFile>(&t).ok())
+            .unwrap_or_default();
+        let name = if project.name.trim().is_empty() {
+            id.clone()
+        } else {
+            project.name.clone()
+        };
+        out.push(ProjectEntry {
+            id,
+            name,
+            clips: project.project.clips.len(),
+            media: project.media.len(),
+            modified: modified_ms(&path),
+        });
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+/// 新建空项目，返回项目 id。
+pub fn new_project(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let name = if name.is_empty() {
+        "未命名项目".to_string()
+    } else {
+        name.to_string()
+    };
+    let id = format!(
+        "p{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    save_project(
+        &id,
+        &ProjectFile {
+            name,
+            ..Default::default()
+        },
+    )?;
+    Ok(id)
+}
+
+/// 写项目文件：先写临时文件再替换，避免中途出错把工程写坏。
+pub fn save_project(id: &str, file: &ProjectFile) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(file).map_err(|e| format!("序列化失败：{e}"))?;
+    let path = project_path(id);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("保存失败：{e}"))
+}
+
+pub fn load_project(id: &str) -> Result<ProjectFile, String> {
+    let text = std::fs::read_to_string(project_path(id)).map_err(|e| format!("读取失败：{e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("不是有效的项目文件：{e}"))
+}
+
+pub fn delete_project(id: &str) -> Result<(), String> {
+    std::fs::remove_file(project_path(id)).map_err(|e| format!("删除失败：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_save_load_roundtrip() {
+        let id = format!("test{}", std::process::id());
+        let file = ProjectFile {
+            name: "测试项目".into(),
+            media: vec!["a.mp4".into()],
+            ..Default::default()
+        };
+        save_project(&id, &file).unwrap();
+        let back = load_project(&id).unwrap();
+        assert_eq!(back.name, "测试项目");
+        assert_eq!(back.media.len(), 1);
+        assert!(list_projects().iter().any(|e| e.id == id));
+        delete_project(&id).unwrap();
+        assert!(load_project(&id).is_err());
+    }
+}

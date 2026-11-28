@@ -1,0 +1,540 @@
+// 逐像素调色管线，与 chroma-color/src/ops.rs 的 CPU 参考实现严格对应。
+// 空间类操作（纹理/清晰度/去朦胧/锐化/降噪）需要多趟模糊，放在后续 pass。
+
+const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+struct Params {
+    temp: f32, tint: f32, exposure: f32, contrast: f32,
+    highlights: f32, shadows: f32, whites: f32, blacks: f32,
+    texture: f32, clarity: f32, dehaze: f32, vibrance: f32,
+    saturation: f32, grain_amount: f32, grain_size: f32, grain_roughness: f32,
+    vig_amount: f32, vig_mid: f32, vig_feather: f32, vig_highlight: f32,
+    sh_hue: f32, sh_sat: f32, sh_lum: f32, wb_r: f32,
+    mi_hue: f32, mi_sat: f32, mi_lum: f32, wb_g: f32,
+    hi_hue: f32, hi_sat: f32, hi_lum: f32, wb_b: f32,
+    blending: f32, balance: f32, flags: f32, width: f32,
+    height: f32, gl_hue: f32, gl_sat: f32, gl_lum: f32,
+    bands: array<vec4<f32>, 8>,
+};
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> lut: array<f32>;
+@group(0) @binding(2) var src: texture_2d<f32>;
+@group(0) @binding(3) var dst: texture_storage_2d<rgba32float, write>;
+// 视频预览走 8bit 输出，省掉 CPU 侧的回读转换。
+@group(0) @binding(4) var dst8: texture_storage_2d<rgba8unorm, write>;
+// 局部蒙版：第 0 个 vec4 是头（x = 本帧生效的蒙版数），
+// 之后每个蒙版占 LOCAL_VECS 个 vec4，末尾是画笔 dab。
+@group(0) @binding(5) var<storage, read> locals: array<vec4<f32>>;
+
+/// 单帧最多处理的局部蒙版数（与 Rust 侧 MAX_GPU_LOCALS 一致）。
+const MAX_LOCALS: u32 = 8u;
+const LOCAL_VECS: u32 = 6u;
+/// 画笔 dab 在 locals 里的起始下标（跳过头部和所有蒙版槽）。
+const DAB_BASE: u32 = 1u + MAX_LOCALS * LOCAL_VECS;
+
+const LUT_N: u32 = 4096u;
+const FLAG_HSL: u32 = 1u;
+const FLAG_GRADING: u32 = 2u;
+const FLAG_CURVE: u32 = 4u;
+/// 输入是 8bit sRGB 原值（预览快路径），先解码再调色。
+const FLAG_SRGB_IN: u32 = 8u;
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, LUMA);
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let v = max(c, 0.0);
+    if (v <= 0.0031308) {
+        return 12.92 * v;
+    }
+    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+fn encoded(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb(c.x), linear_to_srgb(c.y), linear_to_srgb(c.z));
+}
+
+fn decoded(e: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear(e.x), srgb_to_linear(e.y), srgb_to_linear(e.z));
+}
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0;
+    if (abs(d) < 1e-9) {
+        if (x < e0) { return 0.0; }
+        return 1.0;
+    }
+    let t = clamp((x - e0) / d, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+/// 与 Rust 的 f32::rem_euclid 一致（b > 0）。
+fn rem_e(a: f32, b: f32) -> f32 {
+    return a - b * floor(a / b);
+}
+
+/// 与 CPU 一致：v < 0.5 走左支，否则走右支。
+fn contrast_ch(v: f32, k: f32) -> f32 {
+    let c = clamp(v, 0.0, 1.0);
+    if (c < 0.5) {
+        return 0.5 * pow(2.0 * c, k);
+    }
+    return 1.0 - 0.5 * pow(2.0 * (1.0 - c), k);
+}
+
+fn contrast_op(e: vec3<f32>, amount: f32) -> vec3<f32> {
+    if (abs(amount) < 1e-4) {
+        return e;
+    }
+    let k = exp(0.7 * (amount / 100.0));
+    return vec3<f32>(contrast_ch(e.x, k), contrast_ch(e.y, k), contrast_ch(e.z, k));
+}
+
+fn tonal_with(e: vec3<f32>, hi: f32, sh: f32, wh: f32, bl: f32) -> vec3<f32> {
+    if (hi == 0.0 && sh == 0.0 && wh == 0.0 && bl == 0.0) {
+        return e;
+    }
+    let l = clamp(luma(e), 0.0, 1.0);
+    var l2 = l;
+    if (hi != 0.0) {
+        let w = sstep(0.45, 1.0, l);
+        l2 = l2 + (hi / 100.0) * 0.22 * w;
+    }
+    if (sh != 0.0) {
+        let w = 1.0 - sstep(0.0, 0.55, l);
+        l2 = l2 + (sh / 100.0) * 0.22 * w;
+    }
+    if (wh != 0.0) {
+        let w = sstep(0.5, 1.0, l);
+        l2 = l2 + (wh / 100.0) * 0.25 * w * w;
+    }
+    if (bl != 0.0) {
+        let w = 1.0 - sstep(0.0, 0.5, l);
+        l2 = l2 + (bl / 100.0) * 0.25 * w * w;
+    }
+    // 逐通道加同一偏移，与 CPU 一致：按亮度比例缩放会放大暗部的彩色噪声。
+    let d = clamp(l2, 0.0, 1.0) - l;
+    return clamp(e + vec3<f32>(d, d, d), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonal_op(e: vec3<f32>) -> vec3<f32> {
+    return tonal_with(e, P.highlights, P.shadows, P.whites, P.blacks);
+}
+
+fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    let mn = min(c.x, min(c.y, c.z));
+    let l = (mx + mn) * 0.5;
+    let d = mx - mn;
+    if (abs(d) < 1e-6) {
+        return vec3<f32>(0.0, 0.0, l);
+    }
+    var s: f32;
+    if (l > 0.5) {
+        s = d / max(2.0 - mx - mn, 1e-6);
+    } else {
+        s = d / max(mx + mn, 1e-6);
+    }
+    var h: f32;
+    if (mx == c.x) {
+        h = rem_e((c.y - c.z) / d, 6.0);
+    } else if (mx == c.y) {
+        h = (c.z - c.x) / d + 2.0;
+    } else {
+        h = (c.x - c.y) / d + 4.0;
+    }
+    return vec3<f32>(h / 6.0, clamp(s, 0.0, 1.0), l);
+}
+
+fn hue_to_rgb(p: f32, q: f32, t_in: f32) -> f32 {
+    let t = rem_e(t_in, 1.0);
+    if (t < 1.0 / 6.0) {
+        return p + (q - p) * 6.0 * t;
+    } else if (t < 0.5) {
+        return q;
+    } else if (t < 2.0 / 3.0) {
+        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    }
+    return p;
+}
+
+fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
+    let h = rem_e(hsl.x, 1.0);
+    let s = clamp(hsl.y, 0.0, 1.0);
+    let l = clamp(hsl.z, 0.0, 1.0);
+    if (abs(s) < 1e-6) {
+        return vec3<f32>(l, l, l);
+    }
+    var q: f32;
+    if (l < 0.5) {
+        q = l * (1.0 + s);
+    } else {
+        q = l + s - l * s;
+    }
+    let p = 2.0 * l - q;
+    return vec3<f32>(
+        hue_to_rgb(p, q, h + 1.0 / 3.0),
+        hue_to_rgb(p, q, h),
+        hue_to_rgb(p, q, h - 1.0 / 3.0)
+    );
+}
+
+fn saturation_op(e: vec3<f32>, amount: f32) -> vec3<f32> {
+    if (amount == 0.0) {
+        return e;
+    }
+    let l = luma(e);
+    let f = 1.0 + amount / 100.0;
+    return max(vec3<f32>(l, l, l) + (e - vec3<f32>(l, l, l)) * f, vec3<f32>(0.0));
+}
+
+fn hue_dist(a: f32, b: f32) -> f32 {
+    let d = rem_e(a - b, 1.0);
+    return min(d, 1.0 - d);
+}
+
+fn vibrance_op(e: vec3<f32>, amount: f32) -> vec3<f32> {
+    if (amount == 0.0) {
+        return e;
+    }
+    let hsl = rgb_to_hsl(e);
+    let sw = clamp(1.0 - hsl.y, 0.0, 1.0);
+    let skin = 1.0 - 0.75 * (1.0 - sstep(0.0, 0.14, hue_dist(hsl.x, 0.09)));
+    let f = 1.0 + (amount / 100.0) * sw * skin;
+    return saturation_op(e, (f - 1.0) * 100.0);
+}
+
+fn wrap_deg(d: f32) -> f32 {
+    var x = d % 360.0;
+    if (x > 180.0) { x = x - 360.0; }
+    if (x <= -180.0) { x = x + 360.0; }
+    return x;
+}
+
+fn hsl_centers(i: u32) -> f32 {
+    var c = array<f32, 8>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0);
+    return c[i];
+}
+
+fn hsl_adjust_op(e: vec3<f32>) -> vec3<f32> {
+    var c = rgb_to_hsl(e);
+    let gate = sstep(0.02, 0.18, c.y);
+    if (gate <= 0.0) {
+        return e;
+    }
+    let hdeg = c.x * 360.0;
+    var dh = 0.0;
+    var ds = 0.0;
+    var dl = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let center = hsl_centers(i);
+        let prev = hsl_centers((i + 7u) % 8u);
+        let next = hsl_centers((i + 1u) % 8u);
+        let span_l = wrap_deg(center - prev);
+        let span_r = wrap_deg(next - center);
+        let d = wrap_deg(hdeg - center);
+        var w: f32;
+        if (d >= 0.0) {
+            w = clamp(1.0 - d / span_r, 0.0, 1.0);
+        } else {
+            w = clamp(1.0 + d / span_l, 0.0, 1.0);
+        }
+        if (w <= 0.0) {
+            continue;
+        }
+        let b = P.bands[i];
+        dh = dh + b.x / 100.0 * 0.12 * w;
+        ds = ds + b.y / 100.0 * w;
+        dl = dl + b.z / 100.0 * 0.5 * w;
+    }
+    c.x = rem_e(c.x + dh * gate, 1.0);
+    c.y = clamp(c.y * (1.0 + ds * gate), 0.0, 1.0);
+    // 与 CPU 一致：亮度按比例缩放，避免暗部被压成 0。
+    c.z = clamp(c.z * (1.0 + dl * gate), 0.0, 1.0);
+    return hsl_to_rgb(c);
+}
+
+fn apply_wheel(e: vec3<f32>, hue_deg: f32, sat: f32, lum: f32, weight: f32) -> vec3<f32> {
+    var out = e;
+    if (sat > 0.0) {
+        let tint = hsl_to_rgb(vec3<f32>(rem_e(hue_deg / 360.0, 1.0), 1.0, 0.5));
+        let tl = luma(tint);
+        let dir = tint - vec3<f32>(tl, tl, tl);
+        // 乘性上色：纯黑仍是纯黑，与 CPU 一致。
+        let k = (sat / 100.0) * 0.9 * weight;
+        let g = max(vec3<f32>(1.0) + dir * k, vec3<f32>(0.0));
+        out = clamp(out * g, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (lum != 0.0) {
+        let d = (lum / 100.0) * 0.2 * weight;
+        out = clamp(out + vec3<f32>(d, d, d), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return out;
+}
+
+fn grading_op(e: vec3<f32>) -> vec3<f32> {
+    let l = clamp(luma(e), 0.0, 1.0);
+    let shift = (P.balance / 100.0) * 0.18;
+    let soft = 0.18 + (P.blending / 100.0) * 0.32;
+    let lo = 0.33 + shift;
+    let hi = 0.66 + shift;
+    let w_sh = 1.0 - sstep(lo - soft, lo + soft, l);
+    let w_hi = sstep(hi - soft, hi + soft, l);
+    let w_mid = clamp(1.0 - w_sh - w_hi, 0.0, 1.0);
+    var out = e;
+    if (w_sh > 1e-4) {
+        out = apply_wheel(out, P.sh_hue, P.sh_sat, P.sh_lum, w_sh);
+    }
+    if (w_mid > 1e-4) {
+        out = apply_wheel(out, P.mi_hue, P.mi_sat, P.mi_lum, w_mid);
+    }
+    if (w_hi > 1e-4) {
+        out = apply_wheel(out, P.hi_hue, P.hi_sat, P.hi_lum, w_hi);
+    }
+    if (P.gl_sat > 0.0 || P.gl_lum != 0.0) {
+        out = apply_wheel(out, P.gl_hue, P.gl_sat, P.gl_lum, 1.0);
+    }
+    return out;
+}
+
+fn lut_sample(ch: u32, x: f32) -> f32 {
+    let v = clamp(x, 0.0, 1.0) * f32(LUT_N - 1u);
+    let i0 = u32(floor(v));
+    let i1 = min(i0 + 1u, LUT_N - 1u);
+    let f = v - f32(i0);
+    let a = lut[ch * LUT_N + i0];
+    let b = lut[ch * LUT_N + i1];
+    return a + (b - a) * f;
+}
+
+fn hash2(x: i32, y: i32, seed: u32) -> f32 {
+    var h = (bitcast<u32>(x) * 0x27d4eb2du) ^ (bitcast<u32>(y) * 0x165667b1u) ^ seed;
+    h = h ^ (h >> 15u);
+    h = h * 0x2545f491u;
+    h = h ^ (h >> 13u);
+    return f32(h & 0xffffu) / 32767.5 - 1.0;
+}
+
+/// 中间调颗粒最明显；与 CPU 一致，逐通道计算 m。
+fn grain_m(v: f32) -> f32 {
+    return clamp(1.0 - abs(v - 0.5) * 1.2, 0.0, 1.0);
+}
+
+fn grain_op(e: vec3<f32>, x: u32, y: u32) -> vec3<f32> {
+    if (P.grain_amount <= 0.0) {
+        return e;
+    }
+    let amp = (P.grain_amount / 100.0) * 0.10;
+    let cell = max(1.0, 1.0 + (P.grain_size / 100.0) * 3.0);
+    let rough = clamp(P.grain_roughness / 100.0, 0.0, 1.0);
+    // +1e-4 与 CPU 侧保持一致，消除除法舍入差导致的分块错位。
+    let cx = i32(f32(x) / cell + 1e-4);
+    let cy = i32(f32(y) / cell + 1e-4);
+    let n1 = hash2(cx, cy, 0x9e37u);
+    let fine = hash2(i32(x), i32(y), 0x51edu);
+    let n = n1 * (1.0 - rough * 0.6) + fine * rough * 0.6;
+    return vec3<f32>(
+        clamp(e.x + n * amp * grain_m(e.x), 0.0, 1.0),
+        clamp(e.y + n * amp * grain_m(e.y), 0.0, 1.0),
+        clamp(e.z + n * amp * grain_m(e.z), 0.0, 1.0)
+    );
+}
+
+/// 单个像素的完整调色链路，返回线性光结果。
+fn grade_px(gid: vec3<u32>) -> vec3<f32> {
+    let w = u32(P.width);
+    var px = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    // 预览快路径传的是 8bit sRGB 原值，这里先解到线性光。
+    if ((u32(P.flags) & FLAG_SRGB_IN) != 0u) {
+        px = decoded(px);
+    }
+
+    // 1) 线性：白平衡增益 + 曝光
+    px = px * vec3<f32>(P.wb_r, P.wb_g, P.wb_b);
+    if (P.exposure != 0.0) {
+        px = px * exp2(P.exposure);
+    }
+
+    var e = encoded(px);
+
+    // 2) 对比度 + 高光/阴影/白/黑
+    e = contrast_op(e, P.contrast);
+    e = tonal_op(e);
+
+    // 3) 鲜艳度 + 饱和度
+    e = vibrance_op(e, P.vibrance);
+    e = saturation_op(e, P.saturation);
+
+    // 4) 曲线 → HSL → 颜色分级
+    if ((u32(P.flags) & FLAG_CURVE) != 0u) {
+        e = vec3<f32>(lut_sample(0u, e.x), lut_sample(1u, e.y), lut_sample(2u, e.z));
+    }
+    if ((u32(P.flags) & FLAG_HSL) != 0u) {
+        e = hsl_adjust_op(e);
+    }
+    if ((u32(P.flags) & FLAG_GRADING) != 0u) {
+        e = grading_op(e);
+    }
+
+    // 5) 颗粒
+    e = grain_op(e, gid.x, gid.y);
+
+    var out = decoded(e);
+
+    // 6) 暗角
+    if (P.vig_amount != 0.0) {
+        let u = (f32(gid.x) + 0.5) / f32(w) * 2.0 - 1.0;
+        let v = (f32(gid.y) + 0.5) / f32(u32(P.height)) * 2.0 - 1.0;
+        let d = sqrt((u * u + v * v) * 0.5);
+        let inner = clamp(P.vig_mid * 0.95, 0.0, 0.95);
+        let feather = clamp(P.vig_feather, 0.02, 1.0);
+        let t = sstep(inner, inner + feather, d);
+        let amt = P.vig_amount;
+        var k = 1.0 + amt * t;
+        if (amt < 0.0) {
+            let l = luma(out);
+            let hi = sstep(0.55, 1.0, l) * clamp(P.vig_highlight, 0.0, 1.0);
+            k = 1.0 + amt * t * (1.0 - hi);
+        }
+        out = max(out * k, vec3<f32>(0.0));
+    }
+
+    return out;
+}
+
+/// 蒙版权重，按 CPU 的 `Mask::alpha_at` 逐条复刻（线性 / 径向 / 画笔）。
+fn mask_alpha(u: f32, v: f32, aspect: f32, base: u32) -> f32 {
+    let kind = u32(locals[base].x);
+    let p1 = locals[base + 1u];
+    let p2 = locals[base + 2u];
+    var a: f32;
+    if (kind == 0u) {
+        let dx = p1.z - p1.x;
+        let dy = p1.w - p1.y;
+        let len2 = dx * dx + dy * dy;
+        if (len2 < 1e-9) {
+            a = 1.0;
+        } else {
+            let t = ((u - p1.x) * dx + (v - p1.y) * dy) / len2;
+            a = sstep(0.0, 1.0, t);
+        }
+    } else if (kind == 1u) {
+        let rx = max(p1.z, 1e-4);
+        let ry = max(p1.w, 1e-4);
+        let th = p2.x;
+        let s = sin(th);
+        let c = cos(th);
+        let dx = (u - p1.x) / rx;
+        let dy = (v - p1.y) / ry;
+        let k = max(ry / aspect, 1e-4);
+        let lx = dx * c - dy * s * k;
+        let ly = dx * s + dy * c * k;
+        let d = sqrt(lx * lx + ly * ly);
+        let f = clamp(p2.y, 0.0, 0.999);
+        a = 1.0 - sstep(1.0 - f, 1.0, d);
+    } else {
+        let start = u32(p2.x);
+        let n = u32(p2.y);
+        var acc = 0.0;
+        for (var i = 0u; i < n; i = i + 1u) {
+            let d = locals[DAB_BASE + start + i];
+            let ex = (u - d.x) * aspect;
+            let ey = v - d.y;
+            let dd = sqrt(ex * ex + ey * ey);
+            let r = max(d.z, 1e-4);
+            let cov = 1.0 - sstep(r * 0.5, r, dd);
+            let flow = clamp(d.w, -1.0, 1.0);
+            let cc = cov * abs(flow);
+            if (flow < 0.0) {
+                acc = acc * (1.0 - cc);
+            } else {
+                acc = max(acc, cc);
+            }
+        }
+        a = acc;
+    }
+    a = clamp(a, 0.0, 1.0);
+    if (locals[base].y > 0.5) {
+        a = 1.0 - a;
+    }
+    return a;
+}
+
+/// 局部修正：与 CPU `apply_correction` 同序（线性白平衡 → 编码域曝光/对比/明暗/饱和）。
+fn correction_op(lin: vec3<f32>, base: u32) -> vec3<f32> {
+    let g = locals[base + 3u];
+    let c = locals[base + 4u];
+    let d = locals[base + 5u];
+    var px = lin * vec3<f32>(g.x, g.y, g.z);
+    // 全为 0 时不做编解码往返，避免引入与 CPU 不同的舍入误差。
+    if (g.w == 0.0 && c.x == 0.0 && c.y == 0.0 && c.z == 0.0 && c.w == 0.0 && d.x == 0.0 && d.y == 0.0) {
+        return px;
+    }
+    var e = encoded(px);
+    if (g.w != 0.0) {
+        e = e * exp2(g.w);
+    }
+    e = contrast_op(e, c.x);
+    e = tonal_with(e, c.y, c.z, c.w, d.x);
+    e = saturation_op(e, d.y);
+    return decoded(e);
+}
+
+/// 按顺序叠加所有局部蒙版（与 CPU 的逐蒙版混合同序）。
+fn apply_locals_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
+    let n = u32(locals[0].x);
+    if (n == 0u) {
+        return lin;
+    }
+    let w = f32(u32(P.width));
+    let h = f32(max(u32(P.height), 1u));
+    let u = (f32(gid.x) + 0.5) / w;
+    let v = (f32(gid.y) + 0.5) / h;
+    let aspect = w / h;
+    var out = lin;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let base = 1u + i * LOCAL_VECS;
+        let a = mask_alpha(u, v, aspect, base);
+        if (a <= 1e-4) {
+            continue;
+        }
+        let dst_c = correction_op(out, base);
+        out = out + (dst_c - out) * a;
+    }
+    return out;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(P.width);
+    let h = u32(P.height);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    textureStore(
+        dst,
+        vec2<i32>(i32(gid.x), i32(gid.y)),
+        vec4<f32>(apply_locals_px(grade_px(gid), gid), 1.0)
+    );
+}
+
+/// 视频预览用：直接输出 8bit sRGB（RGBA8），省掉 CPU 侧二次转换。
+@compute @workgroup_size(8, 8, 1)
+fn main_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(P.width);
+    let h = u32(P.height);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let c = encoded(apply_locals_px(grade_px(gid), gid));
+    textureStore(dst8, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(c, 1.0));
+}

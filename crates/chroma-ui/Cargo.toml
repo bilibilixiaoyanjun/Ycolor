@@ -1,0 +1,11 @@
+[package]
+name = "chroma-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "调色面板 schema：Windows/Android 双端共用的控件定义与取值映射"
+
+[dependencies]
+chroma-color = { path = "../chroma-color" }
+serde = { workspace = true }
+serde_json = { workspace = true }

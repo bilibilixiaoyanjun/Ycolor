@@ -1,0 +1,15 @@
+[package]
+name = "chroma-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android JNI 桥：把 chroma-color 的调色管线暴露给 Kotlin 层"
+
+[lib]
+name = "chroma_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+chroma-color = { path = "../chroma-color" }
+serde_json = { workspace = true }
+jni = "0.21"
