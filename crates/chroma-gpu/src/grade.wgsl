@@ -31,6 +31,26 @@ struct Params {
 // 3D / 1D 胶片 LUT 的颜色表（RGB 存在 xyz，w 未用）。
 @group(0) @binding(6) var<storage, read> cube: array<vec4<f32>>;
 
+// 空间类（纹理/清晰度/去朦胧）多趟链路用的工作纹理与亮度平面。
+// 7 = 工作纹理输出（线性 rgba32float），8 = 亮度平面输出（r32float）。
+@group(0) @binding(7) var work_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(8) var plane_out: texture_storage_2d<r32float, write>;
+// 9 = 模糊源/亮度平面，14 = 模糊结果/暗通道平面。
+@group(0) @binding(9) var plane_a: texture_2d<f32>;
+@group(0) @binding(14) var plane_b: texture_2d<f32>;
+// 去朦胧的大气光统计：直方图（原子计数）与解算结果（单个 f32）。
+@group(0) @binding(10) var<storage, read_write> hist: array<atomic<u32>>;
+@group(0) @binding(11) var<storage, read_write> atm: array<f32>;
+
+/// 单趟盒式模糊的参数；每趟一个 256B 对齐的槽，走 dynamic offset。
+struct BlurP {
+    radius: f32, width: f32, height: f32, vertical: f32,
+};
+@group(0) @binding(12) var<uniform> BP: BlurP;
+
+/// 大气光直方图的箱数（16384 箱下量化误差约 6e-5，远小于 1 个 8bit 台阶）。
+const HIST_BINS: u32 = 16384u;
+
 /// 单帧最多处理的局部蒙版数（与 Rust 侧 MAX_GPU_LOCALS 一致）。
 const MAX_LOCALS: u32 = 8u;
 const LOCAL_VECS: u32 = 6u;
@@ -355,9 +375,9 @@ fn grain_op(e: vec3<f32>, x: u32, y: u32) -> vec3<f32> {
     );
 }
 
-/// 单个像素的完整调色链路，返回线性光结果。
-fn grade_px(gid: vec3<u32>) -> vec3<f32> {
-    let w = u32(P.width);
+/// 链路前半段：解码 → 线性白平衡/曝光 → 编码域对比度/明暗 → 回线性。
+/// 空间类效果（纹理/清晰度/去朦胧）在这之后、`tail_px` 之前执行。
+fn head_px(gid: vec3<u32>) -> vec3<f32> {
     var px = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
     // 预览快路径传的是 8bit sRGB 原值，这里先解到线性光。
     if ((u32(P.flags) & FLAG_SRGB_IN) != 0u) {
@@ -375,6 +395,13 @@ fn grade_px(gid: vec3<u32>) -> vec3<f32> {
     // 2) 对比度 + 高光/阴影/白/黑
     e = contrast_op(e, P.contrast);
     e = tonal_op(e);
+    return decoded(e);
+}
+
+/// 链路后半段：编码域鲜艳度/饱和度/曲线/HSL/分级/颗粒 → 线性暗角。
+fn tail_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
+    let w = u32(P.width);
+    var e = encoded(lin);
 
     // 3) 鲜艳度 + 饱和度
     e = vibrance_op(e, P.vibrance);
@@ -415,6 +442,203 @@ fn grade_px(gid: vec3<u32>) -> vec3<f32> {
     }
 
     return out;
+}
+
+/// 单个像素的完整调色链路（无空间类效果时走这一条），返回线性光结果。
+fn grade_px(gid: vec3<u32>) -> vec3<f32> {
+    return tail_px(head_px(gid), gid);
+}
+
+fn in_bounds(gid: vec3<u32>) -> bool {
+    return gid.x < u32(P.width) && gid.y < u32(P.height);
+}
+
+fn store_work(gid: vec3<u32>, c: vec3<f32>) {
+    textureStore(work_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(c, 1.0));
+}
+
+fn store_plane(gid: vec3<u32>, l: f32) {
+    textureStore(plane_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(l, 0.0, 0.0, 0.0));
+}
+
+/// 与 CPU 的 `scale_px` 一致：把三通道按亮度比例缩放到目标亮度。
+fn scale_px(p: vec3<f32>, new_l: f32) -> vec3<f32> {
+    let old = luma(p);
+    if (old < 1e-5) {
+        let d = max(new_l, 0.0);
+        return p + vec3<f32>(d, d, d);
+    }
+    let r = max(new_l / old, 0.0);
+    return p * r;
+}
+
+/// 第一趟：调色的前半段写入工作纹理，同时算出亮度平面。
+@compute @workgroup_size(8, 8, 1)
+fn stage_head(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let lin = head_px(gid);
+    store_work(gid, lin);
+    store_plane(gid, luma(lin));
+}
+
+/// 单轴盒式模糊；边缘按 clamp 取样，与 CPU 的 `spatial::blur_pass` 一致。
+@compute @workgroup_size(8, 8, 1)
+fn blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u32(BP.width) || gid.y >= u32(BP.height)) {
+        return;
+    }
+    let rad = i32(BP.radius);
+    let norm = 1.0 / f32(rad * 2 + 1);
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    var acc = 0.0;
+    if (BP.vertical < 0.5) {
+        for (var k = -rad; k <= rad; k = k + 1) {
+            let xx = clamp(x + k, 0, i32(BP.width) - 1);
+            acc = acc + textureLoad(plane_a, vec2<i32>(xx, y), 0).r;
+        }
+    } else {
+        for (var k = -rad; k <= rad; k = k + 1) {
+            let yy = clamp(y + k, 0, i32(BP.height) - 1);
+            acc = acc + textureLoad(plane_a, vec2<i32>(x, yy), 0).r;
+        }
+    }
+    store_plane(gid, acc * norm);
+}
+
+/// 纹理：按高频细节反差的门限增强局部对比度。
+@compute @workgroup_size(8, 8, 1)
+fn apply_texture(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let base = textureLoad(plane_a, g, 0).r;
+    let b = textureLoad(plane_b, g, 0).r;
+    let d = base - b;
+    let gate = sstep(0.002, 0.02, abs(d));
+    let nl = base + d * (P.texture / 100.0) * gate;
+    let out = scale_px(p, max(nl, 0.0));
+    store_work(gid, out);
+    store_plane(gid, luma(out));
+}
+
+/// 清晰度：按亮度中段的权重增强中低频对比度。
+@compute @workgroup_size(8, 8, 1)
+fn apply_clarity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let base = textureLoad(plane_a, g, 0).r;
+    let b = textureLoad(plane_b, g, 0).r;
+    let d = base - b;
+    let m = sstep(0.0, 0.25, base) * (1.0 - sstep(0.75, 1.4, base));
+    let nl = base + d * (P.clarity / 100.0) * 0.9 * m;
+    let out = scale_px(p, max(nl, 0.0));
+    store_work(gid, out);
+    store_plane(gid, luma(out));
+}
+
+/// 暗通道：三通道最小值，供去朦胧估计透射率。
+@compute @workgroup_size(8, 8, 1)
+fn make_dark(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let p = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    store_plane(gid, min(p.x, min(p.y, p.z)));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn hist_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < HIST_BINS) {
+        atomicStore(&hist[gid.x], 0u);
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn hist_count(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let l = clamp(textureLoad(plane_a, vec2<i32>(i32(gid.x), i32(gid.y)), 0).r, 0.0, 1.0);
+    let bin = min(u32(l * f32(HIST_BINS - 1u)), HIST_BINS - 1u);
+    atomicAdd(&hist[bin], 1u);
+}
+
+/// 单线程扫描直方图，取 99.5% 分位作为大气光（下限 0.35，与 CPU 一致）。
+@compute @workgroup_size(1, 1, 1)
+fn resolve_atm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    var total = 0u;
+    for (var i = 0u; i < HIST_BINS; i = i + 1u) {
+        total = total + atomicLoad(&hist[i]);
+    }
+    if (total == 0u) {
+        atm[0] = 1.0;
+        return;
+    }
+    let want = u32(f32(total) * 0.995) % total;
+    var acc = 0u;
+    var bin = HIST_BINS - 1u;
+    for (var i = 0u; i < HIST_BINS; i = i + 1u) {
+        acc = acc + atomicLoad(&hist[i]);
+        if (acc > want) {
+            bin = i;
+            break;
+        }
+    }
+    let a = (f32(bin) + 0.5) / f32(HIST_BINS - 1u);
+    atm[0] = max(a, 0.35);
+}
+
+/// 去朦胧：正向按暗通道压透射率去雾，负向提亮雾感。
+@compute @workgroup_size(8, 8, 1)
+fn apply_dehaze(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let dark = clamp(textureLoad(plane_b, g, 0).r, 0.0, 1.0);
+    let a = vec3<f32>(atm[0], atm[0], atm[0]);
+    let amt = P.dehaze / 100.0;
+    var out: vec3<f32>;
+    if (amt > 0.0) {
+        let t = clamp(1.0 - 0.85 * amt * dark, 0.15, 1.0);
+        out = max((p - a) / t + a, vec3<f32>(0.0));
+    } else {
+        let k = -amt;
+        let lift = 0.12 * k;
+        out = p + (a - p) * 0.35 * k + vec3<f32>(lift, lift, lift);
+    }
+    store_work(gid, out);
+}
+
+/// 最后一趟：后半段调色 + 局部蒙版 + LUT，线性输出。
+@compute @workgroup_size(8, 8, 1)
+fn stage_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let lin = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    let out = finish_px(tail_px(lin, gid), gid);
+    textureStore(dst, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(out, 1.0));
+}
+
+/// 同上，预览快路径输出 8bit（shader 内做 sRGB 编码）。
+@compute @workgroup_size(8, 8, 1)
+fn stage_tail8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let lin = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    let out = encoded(finish_px(tail_px(lin, gid), gid));
+    textureStore(dst8, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(out, 1.0));
 }
 
 /// 蒙版权重，按 CPU 的 `Mask::alpha_at` 逐条复刻（线性 / 径向 / 画笔）。

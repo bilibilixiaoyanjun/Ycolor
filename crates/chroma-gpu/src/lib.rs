@@ -4,8 +4,9 @@
 //! 逐像素链路放在 WGSL 里，目标是与 CPU 结果在浮点误差内一致。
 //!
 //! 当前覆盖：白平衡（CPU 预乘）、曝光、对比度、高光/阴影/白/黑、
-//! 鲜艳度/饱和度、曲线、HSL、颜色分级、颗粒、暗角、胶片 LUT。
-//! 空间类（纹理/清晰度/去朦胧/锐化/降噪）与局部调整仍需后续多趟 pass。
+//! 鲜艳度/饱和度、曲线、HSL、颜色分级、颗粒、暗角、胶片 LUT，
+//! 以及空间类中的纹理/清晰度/去朦胧（多趟模糊，见 `run_spatial`）。
+//! 锐化与降噪仍未上 GPU，`detail_supported` 为假时调用方需回退 CPU。
 
 use chroma_color::color::wb_gains;
 use chroma_color::curves::CurveSet;
@@ -27,6 +28,80 @@ const LOCAL_VECS: usize = 6;
 /// locals 缓冲的 vec4 总数：1 个头 + 蒙版槽 + dab。
 const LOCALS_VECS: usize = 1 + MAX_GPU_LOCALS * LOCAL_VECS + MAX_GPU_DABS;
 
+/// 空间类效果每条模糊链的趟数（与 CPU `spatial::blur` 的半径序列一致）。
+const BLUR_PASSES: usize = 6;
+/// 空间类效果的种类数：纹理 / 清晰度 / 去朦胧。
+const SPATIAL_KINDS: usize = 3;
+/// 去朦胧直方图的箱数（与 shader 里 HIST_BINS 一致）。
+const HIST_BINS: usize = 16384;
+/// 模糊参数 uniform 每个 dynamic offset 槽的字节数（必须 256 对齐）。
+const BLUR_SLOT: u32 = 256;
+
+fn bgl_uniform(binding: u32, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn bgl_uniform_sized(binding: u32, dynamic: bool, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+fn bgl_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn bgl_storage_texture(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn bgl_storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 pub struct Gpu {
     device: std::sync::Arc<wgpu::Device>,
     queue: std::sync::Arc<wgpu::Queue>,
@@ -35,7 +110,67 @@ pub struct Gpu {
     /// 视频预览专用：8bit 输出管线 + 按尺寸复用的纹理/缓冲。
     pipeline8: wgpu::ComputePipeline,
     layout8: wgpu::BindGroupLayout,
+    /// 空间类（纹理/清晰度/去朦胧）多趟链路。
+    pipeline_head: wgpu::ComputePipeline,
+    layout_head: wgpu::BindGroupLayout,
+    pipeline_blur: wgpu::ComputePipeline,
+    layout_blur: wgpu::BindGroupLayout,
+    pipeline_texture: wgpu::ComputePipeline,
+    pipeline_clarity: wgpu::ComputePipeline,
+    pipeline_dehaze: wgpu::ComputePipeline,
+    pipeline_dark: wgpu::ComputePipeline,
+    layout_apply: wgpu::BindGroupLayout,
+    pipeline_hist_clear: wgpu::ComputePipeline,
+    pipeline_hist_count: wgpu::ComputePipeline,
+    pipeline_resolve: wgpu::ComputePipeline,
+    layout_hist: wgpu::BindGroupLayout,
+    pipeline_tail: wgpu::ComputePipeline,
+    pipeline_tail8: wgpu::ComputePipeline,
     preview: std::sync::Mutex<Option<PreviewSlot>>,
+}
+
+/// 空间类多趟链路的工作纹理与平面，按尺寸复用（预览）或一次性创建（导出）。
+struct SpatialRes {
+    size: (u32, u32),
+    /// 4 块线性工作纹理的视图（纹理本身由绑定组持有）。
+    work_read: [wgpu::TextureView; 4],
+    work_write: [wgpu::TextureView; 4],
+    /// 4 块单通道平面：0/1 是亮度（交替），2/3 是模糊乒乓。
+    plane_read: [wgpu::TextureView; 4],
+    plane_write: [wgpu::TextureView; 4],
+    /// 去朦胧的大气光（单个 f32，直方图解算后写入）。
+    atm: wgpu::Buffer,
+    /// 18 槽模糊参数（3 类效果 × 6 趟），走 dynamic offset。
+    blurp: wgpu::Buffer,
+    head: wgpu::BindGroup,
+    /// 4 种模糊纹理对：L0→P0、L1→P0、P0→P1、P1→P0。
+    blur: [wgpu::BindGroup; 4],
+    hist_clear: wgpu::BindGroup,
+    hist_resolve: wgpu::BindGroup,
+    /// 按亮度平面下标（0/1）预先建好的直方图计数绑定组。
+    hist_count: [wgpu::BindGroup; 2],
+}
+
+/// 本帧是否启用了空间类效果（这三项要走多趟链路）。
+fn spatial_active(p: &GradeParams) -> bool {
+    let b = &p.basic;
+    b.texture != 0.0 || b.clarity != 0.0 || b.dehaze != 0.0
+}
+
+/// 锐化/降噪是否为零。这两项尚未在 GPU 上实现，调用方需回退 CPU。
+pub fn detail_supported(p: &GradeParams) -> bool {
+    p.detail.sharpen_amount == 0.0
+        && p.detail.noise_luminance == 0.0
+        && p.detail.noise_color == 0.0
+}
+
+/// 与 CPU `spatial::enhance` 一致：六趟半径 r,r,0.66r,0.66r,0.44r,0.44r（各自四舍五入）。
+fn blur_radii(short: f32, scale: f32, floor: f32) -> [f32; BLUR_PASSES] {
+    let r = (short * scale).max(floor);
+    let a = r.round().max(1.0);
+    let b = (r * 0.66).round().max(1.0);
+    let c = (r * 0.44).round().max(1.0);
+    [a, a, b, b, c, c]
 }
 
 /// 视频预览的一帧资源缓存，避免每帧重新创建纹理和缓冲。
@@ -61,6 +196,8 @@ struct PreviewSlot {
     /// 上一次上传的调色参数：参数没变就不重算 LUT、不重写 uniform。
     /// 播放时参数通常整段不变，这一份缓存省掉每帧的 LUT 构建。
     last_params: Option<GradeParams>,
+    /// 空间类效果的多趟资源；第一次用到纹理/清晰度/去朦胧时才创建。
+    spatial: Option<Box<SpatialRes>>,
 }
 
 impl Gpu {
@@ -265,6 +402,91 @@ impl Gpu {
             cache: None,
         });
 
+        // ---- 空间类多趟链路 ----
+        let layout_head = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("spatial-bgl-head"),
+            entries: &[
+                bgl_uniform(0, false),
+                bgl_texture(2),
+                bgl_storage_texture(7, wgpu::TextureFormat::Rgba32Float),
+                bgl_storage_texture(8, wgpu::TextureFormat::R32Float),
+            ],
+        });
+        let layout_blur = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("spatial-bgl-blur"),
+            entries: &[
+                bgl_texture(9),
+                bgl_storage_texture(8, wgpu::TextureFormat::R32Float),
+                bgl_uniform_sized(12, true, 16),
+            ],
+        });
+        let layout_apply = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("spatial-bgl-apply"),
+            entries: &[
+                bgl_uniform(0, false),
+                bgl_texture(2),
+                bgl_storage_texture(7, wgpu::TextureFormat::Rgba32Float),
+                bgl_storage_texture(8, wgpu::TextureFormat::R32Float),
+                bgl_texture(9),
+                bgl_texture(14),
+                // 去朦胧的大气光，由直方图解算后写入。
+                bgl_storage(11, false),
+            ],
+        });
+        let layout_hist = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("spatial-bgl-hist"),
+            entries: &[
+                // hist_count 用 in_bounds 取宽高。
+                bgl_uniform(0, false),
+                bgl_texture(9),
+                bgl_storage(10, false),
+                bgl_storage(11, false),
+            ],
+        });
+
+        let make_pipeline =
+            |label: &'static str, layout: &wgpu::BindGroupLayout, entry: &'static str| {
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[layout],
+                    push_constant_ranges: &[],
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pl),
+                    module: &shader,
+                    entry_point: entry,
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
+        let pipeline_head = make_pipeline("spatial-head", &layout_head, "stage_head");
+        let pipeline_blur = make_pipeline("spatial-blur", &layout_blur, "blur");
+        let pipeline_texture = make_pipeline("spatial-texture", &layout_apply, "apply_texture");
+        let pipeline_clarity = make_pipeline("spatial-clarity", &layout_apply, "apply_clarity");
+        let pipeline_dehaze = make_pipeline("spatial-dehaze", &layout_apply, "apply_dehaze");
+        let pipeline_dark = make_pipeline("spatial-dark", &layout_apply, "make_dark");
+        let pipeline_hist_clear = make_pipeline("spatial-hist-clear", &layout_hist, "hist_clear");
+        let pipeline_hist_count = make_pipeline("spatial-hist-count", &layout_hist, "hist_count");
+        let pipeline_resolve = make_pipeline("spatial-resolve", &layout_hist, "resolve_atm");
+        // 收尾沿用原有的 0/1/2/3(4)/5/6 布局，只是输入换成工作纹理。
+        let pipeline_tail = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("spatial-tail"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "stage_tail",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pipeline_tail8 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("spatial-tail8"),
+            layout: Some(&pipeline_layout8),
+            module: &shader,
+            entry_point: "stage_tail8",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -272,8 +494,434 @@ impl Gpu {
             layout,
             pipeline8,
             layout8,
+            pipeline_head,
+            layout_head,
+            pipeline_blur,
+            layout_blur,
+            pipeline_texture,
+            pipeline_clarity,
+            pipeline_dehaze,
+            pipeline_dark,
+            layout_apply,
+            pipeline_hist_clear,
+            pipeline_hist_count,
+            pipeline_resolve,
+            layout_hist,
+            pipeline_tail,
+            pipeline_tail8,
             preview: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 建立一套空间类效果用的工作纹理/平面与固定绑定组。
+    fn create_spatial(
+        &self,
+        src: &wgpu::Texture,
+        uniform: &wgpu::Buffer,
+        w: u32,
+        h: u32,
+    ) -> SpatialRes {
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let work: [wgpu::Texture; 4] = std::array::from_fn(|_| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("spatial-work"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        let plane: [wgpu::Texture; 4] = std::array::from_fn(|_| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("spatial-plane"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let work_read: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&work[i]));
+        let work_write: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&work[i]));
+        let plane_read: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&plane[i]));
+        let plane_write: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&plane[i]));
+
+        let hist = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("spatial-hist"),
+            size: (HIST_BINS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let atm = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("spatial-atm"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blurp = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("spatial-blurp"),
+            size: (SPATIAL_KINDS * BLUR_PASSES) as u64 * BLUR_SLOT as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let head = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("spatial-head"),
+            layout: &self.layout_head,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view(src)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&work_write[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&plane_write[0]),
+                },
+            ],
+        });
+
+        // 4 个纹理对：L0→P0、L1→P0、P0→P1、P1→P0。
+        let pairs = [(0usize, 2usize), (1, 2), (2, 3), (3, 2)];
+        let blur: [wgpu::BindGroup; 4] = std::array::from_fn(|i| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("spatial-blur"),
+                layout: &self.layout_blur,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&plane_read[pairs[i].0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(&plane_write[pairs[i].1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        // 只暴露一个 16 字节槽，才能用 dynamic offset 逐趟切换参数。
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &blurp,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(16),
+                        }),
+                    },
+                ],
+            })
+        });
+
+        let hist_bind = |luma: usize| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("spatial-hist"),
+                layout: &self.layout_hist,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&plane_read[luma]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: hist.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: atm.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let hist_clear = hist_bind(0);
+        let hist_resolve = hist_bind(0);
+        let hist_count = [hist_bind(0), hist_bind(1)];
+
+        SpatialRes {
+            size: (w, h),
+            work_read,
+            work_write,
+            plane_read,
+            plane_write,
+            atm,
+            blurp,
+            head,
+            blur,
+            hist_clear,
+            hist_resolve,
+            hist_count,
+        }
+    }
+
+    /// 应用级绑定组：读工作纹理/亮度平面，写工作纹理/亮度平面。
+    fn spatial_apply(
+        &self,
+        res: &SpatialRes,
+        uniform: &wgpu::Buffer,
+        in_work: usize,
+        base: usize,
+        blur: usize,
+        out_work: usize,
+        out_plane: usize,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("spatial-apply"),
+            layout: &self.layout_apply,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&res.work_read[in_work]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&res.work_write[out_work]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&res.plane_write[out_plane]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&res.plane_read[base]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&res.plane_read[blur]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: res.atm.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// 六趟可分离盒式模糊：从 `src_plane` 出发，结果落在 P1（下标 3）。
+    fn blur_chain(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        res: &SpatialRes,
+        kind: usize,
+        src_plane: usize,
+        gx: u32,
+        gy: u32,
+    ) {
+        pass.set_pipeline(&self.pipeline_blur);
+        let mut pair = if src_plane == 0 { 0 } else { 1 };
+        for i in 0..BLUR_PASSES {
+            let offset = ((kind * BLUR_PASSES + i) as u32) * BLUR_SLOT;
+            pass.set_bind_group(0, &res.blur[pair], &[offset]);
+            pass.dispatch_workgroups(gx, gy, 1);
+            pair = if pair <= 1 {
+                2
+            } else if pair == 2 {
+                3
+            } else {
+                2
+            };
+        }
+    }
+
+    /// 执行完整的多趟空间链路：head → 纹理/清晰度/去朦胧 → tail。
+    #[allow(clippy::too_many_arguments)]
+    fn run_spatial(
+        &self,
+        res: &SpatialRes,
+        uniform: &wgpu::Buffer,
+        lut: &wgpu::Buffer,
+        locals: &wgpu::Buffer,
+        cube: &wgpu::Buffer,
+        p: &GradeParams,
+        out8: Option<&wgpu::Texture>,
+        out32: Option<&wgpu::Texture>,
+    ) {
+        let (w, h) = res.size;
+        let short = w.min(h) as f32;
+        let radii = [
+            blur_radii(short, 0.0016, 1.0),
+            blur_radii(short, 0.012, 2.0),
+            blur_radii(short, 0.02, 3.0),
+        ];
+        // 每趟参数占一个 256B 对齐的槽，供 dynamic offset 逐趟取用。
+        for (kind, list) in radii.iter().enumerate() {
+            for (i, r) in list.iter().enumerate() {
+                let slot = ((kind * BLUR_PASSES + i) as u64) * BLUR_SLOT as u64;
+                let vals = [*r, w as f32, h as f32, if i % 2 == 1 { 1.0 } else { 0.0 }];
+                self.queue
+                    .write_buffer(&res.blurp, slot, bytemuck::cast_slice(&vals));
+            }
+        }
+
+        let gx = w.div_ceil(8);
+        let gy = h.div_ceil(8);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("spatial"),
+        });
+        let mut cur_work = 0usize;
+        let mut cur_luma = 0usize;
+        let t = p.basic.texture != 0.0;
+        let c = p.basic.clarity != 0.0;
+        let d = p.basic.dehaze != 0.0;
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("spatial"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline_head);
+            pass.set_bind_group(0, &res.head, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+
+            if t {
+                self.blur_chain(&mut pass, res, 0, 0, gx, gy);
+                let bg = self.spatial_apply(res, uniform, 0, 0, 3, 1, 1);
+                pass.set_pipeline(&self.pipeline_texture);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                cur_work = 1;
+                cur_luma = 1;
+            }
+            if c {
+                self.blur_chain(&mut pass, res, 1, cur_luma, gx, gy);
+                let (ow, ol) = if t { (2, 0) } else { (1, 1) };
+                let bg = self.spatial_apply(res, uniform, cur_work, cur_luma, 3, ow, ol);
+                pass.set_pipeline(&self.pipeline_clarity);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                cur_work = ow;
+                cur_luma = ol;
+            }
+            if d {
+                let dark = 1 - cur_luma;
+                // 暗通道写进空闲的亮度平面，模糊后落在 P1。
+                let bg = self.spatial_apply(
+                    res,
+                    uniform,
+                    cur_work,
+                    1 - dark,
+                    2,
+                    (cur_work + 1) % 4,
+                    dark,
+                );
+                pass.set_pipeline(&self.pipeline_dark);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                self.blur_chain(&mut pass, res, 2, dark, gx, gy);
+
+                pass.set_pipeline(&self.pipeline_hist_clear);
+                pass.set_bind_group(0, &res.hist_clear, &[]);
+                pass.dispatch_workgroups((HIST_BINS / 64) as u32, 1, 1);
+                pass.set_pipeline(&self.pipeline_hist_count);
+                pass.set_bind_group(0, &res.hist_count[cur_luma], &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(&self.pipeline_resolve);
+                pass.set_bind_group(0, &res.hist_resolve, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+
+                let bg = self.spatial_apply(res, uniform, cur_work, cur_luma, 3, 3, 1 - cur_luma);
+                pass.set_pipeline(&self.pipeline_dehaze);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                cur_work = 3;
+            }
+
+            // 收尾：后半段调色 + 局部蒙版 + LUT。
+            let src_view = &res.work_read[cur_work];
+            if let Some(dst) = out8 {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("spatial-tail8"),
+                    layout: &self.layout8,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: lut.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(
+                                &dst.create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: locals.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: cube.as_entire_binding(),
+                        },
+                    ],
+                });
+                pass.set_pipeline(&self.pipeline_tail8);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            } else if let Some(dst) = out32 {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("spatial-tail"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: lut.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                &dst.create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: locals.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: cube.as_entire_binding(),
+                        },
+                    ],
+                });
+                pass.set_pipeline(&self.pipeline_tail);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
     }
 
     /// 在 GPU 上应用调色参数，返回线性光 RGB 结果。
@@ -373,40 +1021,6 @@ impl Gpu {
             mapped_at_creation: false,
         });
 
-        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
-        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grade-bg"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lut_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&dst_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: locals_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cube_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         // copy_texture_to_buffer 要求每行按 256 字节对齐。
         let unpadded = (w * 16) as u32;
         let padded = unpadded.div_ceil(256) * 256;
@@ -422,7 +1036,52 @@ impl Gpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("grade-encoder"),
             });
-        {
+        if spatial_active(p) {
+            // 纹理/清晰度/去朦胧：多趟链路自己提交，结果仍写在 dst 里。
+            let res = self.create_spatial(&src, &uniform_buf, w as u32, h as u32);
+            self.run_spatial(
+                &res,
+                &uniform_buf,
+                &lut_buf,
+                &locals_buf,
+                &cube_buf,
+                p,
+                None,
+                Some(&dst),
+            );
+        } else {
+            let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+            let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("grade-bg"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lut_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&dst_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: locals_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cube_buf.as_entire_binding(),
+                    },
+                ],
+            });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("grade-pass"),
                 timestamp_writes: None,
@@ -694,6 +1353,26 @@ impl Gpu {
         self.queue
             .write_buffer(&s.locals, 0, bytemuck::cast_slice(&locals));
 
+        // 纹理/清晰度/去朦胧走多趟链路；其余参数仍在同一趟 shader 里完成。
+        if spatial_active(p) {
+            if s.spatial.as_ref().map(|r| r.size) != Some((wu, hu)) {
+                let res = self.create_spatial(&s.src, &s.uniform, wu, hu);
+                s.spatial = Some(Box::new(res));
+            }
+            let res = s.spatial.as_ref().unwrap();
+            self.run_spatial(
+                res,
+                &s.uniform,
+                &s.lut,
+                &s.locals,
+                &s.cube,
+                p,
+                Some(s.dst.as_ref()),
+                None,
+            );
+            return Ok(s.dst.clone());
+        }
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -791,6 +1470,7 @@ impl Gpu {
             padded,
             rgba: Vec::new(),
             last_params: None,
+            spatial: None,
         }
     }
 

@@ -1185,6 +1185,8 @@ impl ChromaApp {
             && self.params.color.is_identity()
             && (self.params.lut.is_identity() || self.lut.is_some())
             && chroma_gpu::locals_supported(&self.params)
+            // 锐化/降噪还没上 GPU，有值时必须回退 CPU 管线。
+            && chroma_gpu::detail_supported(&self.params)
     }
 
     fn preview_long_edge(&self) -> u32 {
@@ -2795,7 +2797,7 @@ impl ChromaApp {
             let params = project.params.clone();
             let grade = |img: &mut Image, t: f64| {
                 let mut done = false;
-                if params.local.is_empty() {
+                if params.local.is_empty() && chroma_gpu::detail_supported(&params) {
                     if let Some(g) = gpu.as_ref() {
                         if let Ok(result) = g.grade(img, &params) {
                             *img = result;
@@ -6233,8 +6235,9 @@ fn render_image(
     lut: Option<&chroma_color::lut::Lut>,
 ) -> Image {
     let mut img = chroma_color::geometry::render(src, &params.geometry);
-    // 局部蒙版只有 CPU 管线支持，有蒙版时强制走 CPU。
-    grade_image(&mut img, params, gpu, use_gpu && params.local.is_empty(), time);
+    // 局部蒙版和锐化/降噪只有 CPU 管线支持，用到时强制走 CPU。
+    let gpu_ok = use_gpu && params.local.is_empty() && chroma_gpu::detail_supported(params);
+    grade_image(&mut img, params, gpu, gpu_ok, time);
     if let Some(lut) = lut {
         chroma_color::lut::apply(&mut img, lut, params.lut.strength);
     }

@@ -348,8 +348,7 @@ fn parity_local_brush_preview() {
     assert_preview_close("local-brush", &p);
 }
 
-/// 1D 胶片 LUT 在 GPU 预览路径上与 CPU 一致。
-#[test]
+/// 1D 胶片 LUT 在 GPU 预览路径上与 CPU 一致。#[test]
 fn parity_lut_1d_preview() {
     let lut = chroma_color::lut::Lut::parse(
         "LUT_1D_SIZE 4\n0 0 0\n0.2 0.3 0.4\n0.7 0.6 0.5\n1 1 1\n",
@@ -382,5 +381,44 @@ fn parity_lut_3d_preview() {
     p.lut.path = "test-3d.cube".into();
     p.lut.strength = 65.0;
     assert_preview_close_lut("lut-3d", &p, Some(&lut));
+}
+
+/// 空间类（纹理/清晰度/去朦胧）单项与组合都要与 CPU 一致。
+fn spatial_params(texture: f32, clarity: f32, dehaze: f32) -> GradeParams {
+    let mut p = basic_params();
+    p.basic.texture = texture;
+    p.basic.clarity = clarity;
+    p.basic.dehaze = dehaze;
+    p
+}
+
+#[test]
+fn parity_texture() {
+    assert_close("texture", &spatial_params(45.0, 0.0, 0.0));
+}
+
+#[test]
+fn parity_clarity() {
+    assert_close("clarity", &spatial_params(0.0, 55.0, 0.0));
+}
+
+#[test]
+fn parity_dehaze() {
+    assert_close("dehaze", &spatial_params(0.0, 0.0, 40.0));
+}
+
+#[test]
+fn parity_dehaze_negative() {
+    assert_close("dehaze-negative", &spatial_params(0.0, 0.0, -30.0));
+}
+
+#[test]
+fn parity_spatial_all() {
+    assert_close("spatial-all", &spatial_params(30.0, 40.0, 25.0));
+}
+
+#[test]
+fn parity_spatial_preview() {
+    assert_preview_close("spatial-preview", &spatial_params(30.0, 40.0, 25.0));
 }
 
