@@ -4,16 +4,17 @@
 //! 逐像素链路放在 WGSL 里，目标是与 CPU 结果在浮点误差内一致。
 //!
 //! 当前覆盖：白平衡（CPU 预乘）、曝光、对比度、高光/阴影/白/黑、
-//! 鲜艳度/饱和度、曲线、HSL、颜色分级、颗粒、暗角。
+//! 鲜艳度/饱和度、曲线、HSL、颜色分级、颗粒、暗角、胶片 LUT。
 //! 空间类（纹理/清晰度/去朦胧/锐化/降噪）与局部调整仍需后续多趟 pass。
 
 use chroma_color::color::wb_gains;
 use chroma_color::curves::CurveSet;
+use chroma_color::lut::Lut;
 use chroma_color::mask::Mask;
 use chroma_color::{ops, GradeParams, Image};
 
-/// shader 中 `struct P` 的逐字节镜像：72 个 f32 = 288 字节。
-const UNIFORM_FLOATS: usize = 72;
+/// shader 中 `struct P` 的逐字节镜像：84 个 f32 = 336 字节。
+const UNIFORM_FLOATS: usize = 84;
 const LUT_N: usize = 4096;
 const LUT_CHANNELS: usize = 4;
 
@@ -47,6 +48,11 @@ struct PreviewSlot {
     lut: wgpu::Buffer,
     /// 本帧生效的局部蒙版（逐帧重写，播放中读时间窗）。
     locals: wgpu::Buffer,
+    /// 胶片 LUT 颜色表；容量只增不减，换更大的 LUT 时才重建。
+    cube: wgpu::Buffer,
+    cube_entries: usize,
+    /// 上一次上传的 LUT 编号；播放中不变，省掉每帧重传整张表。
+    last_lut: Option<u64>,
     bind: wgpu::BindGroup,
     /// 回读时每行的字节数（按 256 对齐）。
     padded: u32,
@@ -149,6 +155,17 @@ impl Gpu {
                     },
                     count: None,
                 },
+                // 胶片 LUT 颜色表。
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -221,6 +238,17 @@ impl Gpu {
                     },
                     count: None,
                 },
+                // 胶片 LUT 颜色表。
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout8 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -255,7 +283,7 @@ impl Gpu {
             return Ok(Image::new(w, h));
         }
 
-        let uniform = pack_uniforms(p, w, h);
+        let uniform = pack_uniforms(p, w, h, None);
         let lut = build_lut(p);
 
         // 白平衡增益由 shader 应用（打包在 uniform 里），这里只做 RGBA 展开。
@@ -337,6 +365,13 @@ impl Gpu {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        // 这条链路的 LUT 仍在 CPU 侧叠加，shader 里只需绑一块合法占位缓冲。
+        let cube_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grade-cube"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
 
         let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
         let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
@@ -364,6 +399,10 @@ impl Gpu {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: locals_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: cube_buf.as_entire_binding(),
                 },
             ],
         });
@@ -448,8 +487,9 @@ impl Gpu {
         h: usize,
         p: &GradeParams,
         time: Option<f64>,
+        lut: Option<&Lut>,
     ) -> Result<Vec<u8>, String> {
-        self.encode_preview(rgb8, w, h, p, time)?;
+        self.encode_preview(rgb8, w, h, p, time, lut)?;
         self.read_preview(w, h)
     }
 
@@ -463,8 +503,9 @@ impl Gpu {
         h: usize,
         p: &GradeParams,
         time: Option<f64>,
+        lut: Option<&Lut>,
     ) -> Result<std::sync::Arc<wgpu::Texture>, String> {
-        self.encode_preview(rgb8, w, h, p, time)
+        self.encode_preview(rgb8, w, h, p, time, lut)
     }
 
     /// 把预览纹理拷回 CPU（暂停时算直方图用）。
@@ -544,6 +585,7 @@ impl Gpu {
         h: usize,
         p: &GradeParams,
         time: Option<f64>,
+        lut: Option<&Lut>,
     ) -> Result<std::sync::Arc<wgpu::Texture>, String> {
         let need = w * h * 3;
         if w == 0 || h == 0 || rgb8.len() < need {
@@ -612,17 +654,39 @@ impl Gpu {
             extent,
         );
 
-        // 参数没变（播放中的常态）就不必每帧重建 LUT、重写 uniform。
-        if s.last_params.as_ref() != Some(p) {
-            let mut uni = pack_uniforms(p, w, h);
+        // 参数或 LUT 换过才重写 uniform / 曲线表 / 胶片 LUT 表；
+        // 播放中这些通常整段不变，这里一次都不跑。
+        let lut_rev = lut.map(|l| l.revision);
+        let lut_changed = s.last_lut != lut_rev;
+        if s.last_params.as_ref() != Some(p) || lut_changed {
+            let mut uni = pack_uniforms(p, w, h, lut.map(|l| (l, p.lut.strength)));
             // FLAG_SRGB_IN：告诉 shader 输入是 8bit sRGB 原值。
             uni[34] += 8.0;
             self.queue
                 .write_buffer(&s.uniform, 0, bytemuck::cast_slice(&uni));
-            let lut = build_lut(p);
+            let curve = build_lut(p);
             self.queue
-                .write_buffer(&s.lut, 0, bytemuck::cast_slice(&lut));
+                .write_buffer(&s.lut, 0, bytemuck::cast_slice(&curve));
             s.last_params = Some(p.clone());
+        }
+        if lut_changed {
+            if let Some(l) = lut {
+                // 颜色表按 vec4 存储；容量不够（换更大的 LUT）才重建缓冲与绑定组。
+                if s.cube_entries < l.table.len() {
+                    s.cube = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("preview-cube"),
+                        size: (l.table.len() * 16) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    s.cube_entries = l.table.len();
+                    s.bind = self.preview_bind(&s.uniform, &s.lut, &s.cube, &s.src, &s.dst, &s.locals);
+                }
+                let cube = pack_cube(l);
+                self.queue
+                    .write_buffer(&s.cube, 0, bytemuck::cast_slice(&cube));
+            }
+            s.last_lut = lut_rev;
         }
 
         // 局部蒙版按时间窗生效，逐帧重写（1.8KB，开销可忽略）。
@@ -704,9 +768,45 @@ impl Gpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // 先用一块空表占位；载入 LUT 时按需扩容。
+        let cube = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-cube"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = self.preview_bind(&uniform, &lut, &cube, &src, &dst, &locals);
+        PreviewSlot {
+            size: (w, h),
+            src,
+            dst: std::sync::Arc::new(dst),
+            readback,
+            uniform,
+            lut,
+            locals,
+            cube,
+            cube_entries: 1,
+            last_lut: None,
+            bind,
+            padded,
+            rgba: Vec::new(),
+            last_params: None,
+        }
+    }
+
+    /// 建预览用的绑定组。LUT 表扩容后需要连同新缓冲一起重建。
+    fn preview_bind(
+        &self,
+        uniform: &wgpu::Buffer,
+        lut: &wgpu::Buffer,
+        cube: &wgpu::Buffer,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        locals: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
         let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview-bg"),
             layout: &self.layout8,
             entries: &[
@@ -730,21 +830,12 @@ impl Gpu {
                     binding: 5,
                     resource: locals.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: cube.as_entire_binding(),
+                },
             ],
-        });
-        PreviewSlot {
-            size: (w, h),
-            src,
-            dst: std::sync::Arc::new(dst),
-            readback,
-            uniform,
-            lut,
-            locals,
-            bind,
-            padded,
-            rgba: Vec::new(),
-            last_params: None,
-        }
+        })
     }
 }
 
@@ -852,8 +943,13 @@ fn pack_locals(p: &GradeParams, time: Option<f64>) -> Vec<f32> {
     data
 }
 
-/// 把参数打包成 `struct P` 的 72 个 f32。
-fn pack_uniforms(p: &GradeParams, w: usize, h: usize) -> [f32; UNIFORM_FLOATS] {
+/// 把参数打包成 `struct P` 的 84 个 f32。
+fn pack_uniforms(
+    p: &GradeParams,
+    w: usize,
+    h: usize,
+    lut: Option<(&Lut, f32)>,
+) -> [f32; UNIFORM_FLOATS] {
     let b = &p.basic;
     let fx = &p.effects;
     let mut v = [0f32; UNIFORM_FLOATS];
@@ -896,6 +992,18 @@ fn pack_uniforms(p: &GradeParams, w: usize, h: usize) -> [f32; UNIFORM_FLOATS] {
     if !p.grading.is_identity() {
         flags |= 2;
     }
+    // 胶片 LUT：尺寸/类型/强度与输入域；颜色表单独走 storage 缓冲。
+    if let Some((l, strength)) = lut {
+        v[40] = l.size as f32;
+        v[41] = match l.kind {
+            chroma_color::lut::LutKind::OneDim => 1.0,
+            chroma_color::lut::LutKind::ThreeDim => 2.0,
+        };
+        v[42] = (strength / 100.0).clamp(0.0, 1.0);
+        v[44..47].copy_from_slice(&l.domain_min);
+        v[48..51].copy_from_slice(&l.domain_max);
+        flags |= 16;
+    }
     v[32] = p.grading.blending;
     v[33] = p.grading.balance;
     v[34] = flags as f32;
@@ -912,13 +1020,25 @@ fn pack_uniforms(p: &GradeParams, w: usize, h: usize) -> [f32; UNIFORM_FLOATS] {
     v[31] = gains[2];
 
     for (i, band) in p.hsl.bands().iter().enumerate() {
-        let o = 40 + i * 4;
+        let o = 52 + i * 4;
         v[o] = band.hue;
         v[o + 1] = band.saturation;
         v[o + 2] = band.luminance;
     }
 
     v
+}
+
+/// 把 LUT 颜色表打包成 shader 的 `vec4` 数组（16 字节一项，w 留空）。
+fn pack_cube(l: &Lut) -> Vec<f32> {
+    let mut data = vec![0f32; l.table.len() * 4];
+    for (i, rgb) in l.table.iter().enumerate() {
+        let o = i * 4;
+        data[o] = rgb[0];
+        data[o + 1] = rgb[1];
+        data[o + 2] = rgb[2];
+    }
+    data
 }
 
 /// 4 通道 × 4096 采样的曲线 LUT（第 4 通道留空，仅占位对齐）。

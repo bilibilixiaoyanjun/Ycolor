@@ -14,6 +14,8 @@ struct Params {
     hi_hue: f32, hi_sat: f32, hi_lum: f32, wb_b: f32,
     blending: f32, balance: f32, flags: f32, width: f32,
     height: f32, gl_hue: f32, gl_sat: f32, gl_lum: f32,
+    lut_size: f32, lut_kind: f32, lut_strength: f32, lut_pad: f32,
+    lut_dmin: vec4<f32>, lut_dmax: vec4<f32>,
     bands: array<vec4<f32>, 8>,
 };
 
@@ -26,6 +28,8 @@ struct Params {
 // 局部蒙版：第 0 个 vec4 是头（x = 本帧生效的蒙版数），
 // 之后每个蒙版占 LOCAL_VECS 个 vec4，末尾是画笔 dab。
 @group(0) @binding(5) var<storage, read> locals: array<vec4<f32>>;
+// 3D / 1D 胶片 LUT 的颜色表（RGB 存在 xyz，w 未用）。
+@group(0) @binding(6) var<storage, read> cube: array<vec4<f32>>;
 
 /// 单帧最多处理的局部蒙版数（与 Rust 侧 MAX_GPU_LOCALS 一致）。
 const MAX_LOCALS: u32 = 8u;
@@ -39,6 +43,8 @@ const FLAG_GRADING: u32 = 2u;
 const FLAG_CURVE: u32 = 4u;
 /// 输入是 8bit sRGB 原值（预览快路径），先解码再调色。
 const FLAG_SRGB_IN: u32 = 8u;
+/// 本帧需要叠加胶片 LUT。
+const FLAG_LUT: u32 = 16u;
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, LUMA);
@@ -513,6 +519,74 @@ fn apply_locals_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
     return out;
 }
 
+/// 1D LUT 的单通道采样（与 CPU 的线性插值一致）。
+fn lut1d_ch(x: f32, c: u32) -> f32 {
+    let n = max(P.lut_size - 1.0, 1.0);
+    let f = x * n;
+    let i0 = u32(floor(f));
+    let i1 = min(i0 + 1u, u32(P.lut_size) - 1u);
+    let k = f - floor(f);
+    let a = cube[i0];
+    let b = cube[i1];
+    var av: f32;
+    var bv: f32;
+    if (c == 0u) {
+        av = a.x;
+        bv = b.x;
+    } else if (c == 1u) {
+        av = a.y;
+        bv = b.y;
+    } else {
+        av = a.z;
+        bv = b.z;
+    }
+    return av + (bv - av) * k;
+}
+
+/// 胶片 LUT：与 CPU 一样在编码（sRGB）域采样，再按强度线性混合。
+fn cube_lut_op(lin: vec3<f32>) -> vec3<f32> {
+    if ((u32(P.flags) & FLAG_LUT) == 0u) {
+        return lin;
+    }
+    let strength = clamp(P.lut_strength, 0.0, 1.0);
+    if (strength <= 0.0) {
+        return lin;
+    }
+    let e = encoded(lin);
+    let span = max(P.lut_dmax.xyz - P.lut_dmin.xyz, vec3<f32>(1e-6));
+    let t = clamp((e - P.lut_dmin.xyz) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+    var o: vec3<f32>;
+    if (u32(P.lut_kind) == 1u) {
+        o = vec3<f32>(lut1d_ch(t.x, 0u), lut1d_ch(t.y, 1u), lut1d_ch(t.z, 2u));
+    } else {
+        let n = u32(max(P.lut_size, 2.0));
+        let f = t * f32(n - 1u);
+        let i0 = vec3<u32>(floor(f));
+        let i1 = min(i0 + vec3<u32>(1u), vec3<u32>(n - 1u));
+        let k = f - floor(f);
+        let nn = n * n;
+        let c000 = cube[i0.x + i0.y * n + i0.z * nn].xyz;
+        let c100 = cube[i1.x + i0.y * n + i0.z * nn].xyz;
+        let c010 = cube[i0.x + i1.y * n + i0.z * nn].xyz;
+        let c110 = cube[i1.x + i1.y * n + i0.z * nn].xyz;
+        let c001 = cube[i0.x + i0.y * n + i1.z * nn].xyz;
+        let c101 = cube[i1.x + i0.y * n + i1.z * nn].xyz;
+        let c011 = cube[i0.x + i1.y * n + i1.z * nn].xyz;
+        let c111 = cube[i1.x + i1.y * n + i1.z * nn].xyz;
+        let c00 = mix(c000, c100, k.x);
+        let c10 = mix(c010, c110, k.x);
+        let c01 = mix(c001, c101, k.x);
+        let c11 = mix(c011, c111, k.x);
+        o = mix(mix(c00, c10, k.y), mix(c01, c11, k.y), k.z);
+    }
+    return decoded(e + (o - e) * strength);
+}
+
+/// 完整的逐像素链路：调色 → 局部修正 → 胶片 LUT（与 CPU 同序）。
+fn finish_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
+    return cube_lut_op(apply_locals_px(lin, gid));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(P.width);
@@ -523,7 +597,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(
         dst,
         vec2<i32>(i32(gid.x), i32(gid.y)),
-        vec4<f32>(apply_locals_px(grade_px(gid), gid), 1.0)
+        vec4<f32>(finish_px(grade_px(gid), gid), 1.0)
     );
 }
 
@@ -535,6 +609,6 @@ fn main_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h) {
         return;
     }
-    let c = encoded(apply_locals_px(grade_px(gid), gid));
+    let c = encoded(finish_px(grade_px(gid), gid));
     textureStore(dst8, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(c, 1.0));
 }

@@ -1173,14 +1173,17 @@ impl ChromaApp {
         self.color_pipe.clone()
     }
 
-    /// 预览能否走 GPU 8bit 快路径：没有 LUT 和几何变换，
+    /// 预览能否走 GPU 8bit 快路径：没有几何变换，
     /// 局部蒙版在 GPU 支持下（线性/径向/画笔且数量不超限），
     /// 且色彩管理是默认的 sRGB 直通（否则必须走 CPU 的 OCIO 解码/编码）。
+    ///
+    /// 胶片 LUT 已经在 shader 里实现，加载 LUT 不再掉出快路径；
+    /// 若 LUT 路径已设置但还没载入，这一帧本来也不会叠加 LUT，仍可走 GPU。
     fn fast_preview_ok(&self) -> bool {
         self.use_gpu
-            && self.lut.is_none()
             && self.params.geometry.is_identity()
             && self.params.color.is_identity()
+            && (self.params.lut.is_identity() || self.lut.is_some())
             && chroma_gpu::locals_supported(&self.params)
     }
 
@@ -1557,7 +1560,14 @@ impl ChromaApp {
         let (Some(state), Some(gpu)) = (self.wgpu_state.clone(), self.gpu.as_ref()) else {
             return false;
         };
-        let tex = match gpu.grade_preview_texture(bytes, w, h, &self.params, time) {
+        let tex = match gpu.grade_preview_texture(
+            bytes,
+            w,
+            h,
+            &self.params,
+            time,
+            self.lut.as_ref(),
+        ) {
             Ok(t) => t,
             // 这一帧画不出来（比如显存不够），让调用方走回读 / CPU 路径。
             Err(_) => return false,
@@ -1611,7 +1621,7 @@ impl ChromaApp {
                 self.last_frame_time = Some(t);
             }
         }
-        // GPU 快路径：GPU 能直接算完这组参数（没有 LUT、几何和基础调色改动，
+        // GPU 快路径：GPU 能直接算完这组参数（含胶片 LUT，无几何和 OCIO 改动，
         // 蒙版类型也都支持）时，直接让它吃 8bit 帧再吐 8bit，
         // 省掉 CPU 侧的线性化、编码和 RGB→RGBA 扩张（1280 长边一帧要上百毫秒）。
         let fast_ok = self.fast_preview_ok();
@@ -1636,14 +1646,18 @@ impl ChromaApp {
         // 显存纹理先让位，否则画面会一直停在上一帧快速路径的结果上。
         self.drop_native_id();
         let fast = if fast_ok {
-            self.gpu
-                .as_ref()
-                .and_then(|g| g.grade_preview(bytes, w, h, &self.params, time).ok())
+            self.gpu.as_ref().and_then(|g| {
+                g.grade_preview(bytes, w, h, &self.params, time, self.lut.as_ref())
+                    .ok()
+            })
         } else {
             None
         };
         if let Some(rgba) = fast {
-            self.hist = Some(histogram_rgba8(&rgba));
+            // 直方图只在暂停时算：播放中每帧扫一遍像素纯属浪费，还会挤占预览帧时。
+            if !self.playing {
+                self.hist = Some(histogram_rgba8(&rgba));
+            }
             // 回读的 RGBA 直接转成像素，省掉 from_rgba_unmultiplied 的逐像素反预乘。
             let color = eframe::egui::ColorImage {
                 size: [w, h],
@@ -1679,7 +1693,10 @@ impl ChromaApp {
             time,
             self.lut.as_ref(),
         );
-        self.hist = Some(histogram(&img));
+        // 播放中跳过直方图（约 50 万像素逐点 powf，每帧几毫秒），暂停后再补算。
+        if !self.playing {
+            self.hist = Some(histogram(&img));
+        }
         // CPU 路径同样复用贴图：每帧新建纹理等于每帧重新分配一块显存。
         let mut rgb = Vec::new();
         pipe.to_rgb8(&img, &mut rgb);
@@ -2872,48 +2889,64 @@ impl ChromaApp {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
-                for (page, label) in RAIL_ITEMS {
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 54.0),
-                        egui::Sense::click(),
-                    );
-                    let active = self.page == page;
-                    // 悬停与选中都用缓出曲线过渡，避免高亮突然跳变。
-                    let hover = ctx.animate_bool_with_time_and_easing(
-                        egui::Id::new(("rail-hover", label)),
-                        resp.hovered(),
-                        0.12,
-                        egui::emath::easing::cubic_out,
-                    );
-                    let on = ctx.animate_bool_with_time_and_easing(
-                        egui::Id::new(("rail-on", label)),
-                        active,
-                        0.18,
-                        egui::emath::easing::cubic_out,
-                    );
-                    let painter = ui.painter().clone();
-                    let bg = lerp_color(
-                        egui::Color32::TRANSPARENT,
-                        egui::Color32::from_rgb(38, 38, 38),
-                        hover,
-                    );
-                    let bg = lerp_color(bg, theme::ACCENT, on);
-                    if bg.a() > 0 {
-                        painter.rect_filled(rect.shrink2(egui::vec2(3.0, 3.0)), 12.0, bg);
-                    }
-                    let color = lerp_color(theme::TEXT_MUTE, egui::Color32::WHITE, on);
-                    draw_tool_icon(&painter, page, egui::pos2(rect.center().x, rect.top() + 17.0), color);
-                    painter.text(
-                        egui::pos2(rect.center().x, rect.top() + 32.0),
-                        egui::Align2::CENTER_TOP,
-                        label,
-                        egui::FontId::proportional(12.0),
-                        color,
-                    );
-                    if resp.clicked() {
-                        self.page = page;
-                    }
-                }
+                // 窗口不高时（笔记本小屏、窗口被拉矮）11 项放不下，
+                // 固定 54px 会把末尾的 LUT / 预设裁掉，所以行高按可用高度自适应，
+                // 压到 40px 仍放不下时再交给滚动条。
+                let rows = RAIL_ITEMS.len() as f32;
+                let gap = ui.spacing().item_spacing.y * (rows - 1.0);
+                let row_h = ((ui.available_height() - gap) / rows).clamp(40.0, 54.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        for (page, label) in RAIL_ITEMS {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), row_h),
+                                egui::Sense::click(),
+                            );
+                            let active = self.page == page;
+                            // 悬停与选中都用缓出曲线过渡，避免高亮突然跳变。
+                            let hover = ctx.animate_bool_with_time_and_easing(
+                                egui::Id::new(("rail-hover", label)),
+                                resp.hovered(),
+                                0.12,
+                                egui::emath::easing::cubic_out,
+                            );
+                            let on = ctx.animate_bool_with_time_and_easing(
+                                egui::Id::new(("rail-on", label)),
+                                active,
+                                0.18,
+                                egui::emath::easing::cubic_out,
+                            );
+                            let painter = ui.painter().clone();
+                            let bg = lerp_color(
+                                egui::Color32::TRANSPARENT,
+                                egui::Color32::from_rgb(38, 38, 38),
+                                hover,
+                            );
+                            let bg = lerp_color(bg, theme::ACCENT, on);
+                            if bg.a() > 0 {
+                                painter
+                                    .rect_filled(rect.shrink2(egui::vec2(3.0, 3.0)), 12.0, bg);
+                            }
+                            let color = lerp_color(theme::TEXT_MUTE, egui::Color32::WHITE, on);
+                            draw_tool_icon(
+                                &painter,
+                                page,
+                                egui::pos2(rect.center().x, rect.top() + row_h * 0.32),
+                                color,
+                            );
+                            painter.text(
+                                egui::pos2(rect.center().x, rect.top() + row_h * 0.60),
+                                egui::Align2::CENTER_TOP,
+                                label,
+                                egui::FontId::proportional(12.0),
+                                color,
+                            );
+                            if resp.clicked() {
+                                self.page = page;
+                            }
+                        }
+                    });
             });
     }
 

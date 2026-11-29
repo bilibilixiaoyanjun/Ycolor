@@ -3,8 +3,14 @@
 //! 支持 1D 与 3D LUT（都是 Adobe Cube 文本格式），在 sRGB 编码空间做查找，
 //! 再按强度与原始画面混合。混合也在编码空间做，强度 0 时严格等于原图。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::color::{linear_to_srgb, srgb_to_linear};
 use crate::image::Image;
+
+/// 每次解析出新的 LUT 就取一个新编号，供 GPU 预览判断表数据是否换过，
+/// 避免播放时每帧把整张 LUT 重新传到显存。
+static LUT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LutKind {
@@ -23,6 +29,8 @@ pub struct Lut {
     pub domain_max: [f32; 3],
     /// 颜色表：3D 时按「红最快」顺序，1D 时为 ramp 上各点的输出 RGB。
     pub table: Vec<[f32; 3]>,
+    /// 本次解析的编号，见 [`LUT_REVISION`]。
+    pub revision: u64,
 }
 
 impl Lut {
@@ -120,6 +128,7 @@ impl Lut {
             domain_min,
             domain_max,
             table,
+            revision: LUT_REVISION.fetch_add(1, Ordering::Relaxed),
         })
     }
 

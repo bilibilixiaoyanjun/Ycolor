@@ -205,7 +205,14 @@ fn parity_all_pixelwise() {
 }
 
 /// 预览快路径的 CPU 参考：8bit sRGB 输入 → 解码 → 调色 → 编码回 8bit。
-fn cpu_preview(rgb8: &[u8], w: usize, h: usize, p: &GradeParams, time: Option<f64>) -> Vec<u8> {
+fn cpu_preview(
+    rgb8: &[u8],
+    w: usize,
+    h: usize,
+    p: &GradeParams,
+    time: Option<f64>,
+    lut: Option<&chroma_color::lut::Lut>,
+) -> Vec<u8> {
     let mut img = Image::new(w, h);
     for (i, px) in img.data.iter_mut().enumerate() {
         let o = i * 3;
@@ -216,6 +223,9 @@ fn cpu_preview(rgb8: &[u8], w: usize, h: usize, p: &GradeParams, time: Option<f6
         ];
     }
     chroma_color::apply_at(&mut img, p, time);
+    if let Some(l) = lut {
+        chroma_color::lut::apply(&mut img, l, p.lut.strength);
+    }
     let mut out = Vec::with_capacity(w * h * 4);
     for px in &img.data {
         for c in 0..3 {
@@ -229,6 +239,14 @@ fn cpu_preview(rgb8: &[u8], w: usize, h: usize, p: &GradeParams, time: Option<f6
 
 /// 局部蒙版走 GPU 预览路径时与 CPU 逐像素一致（8bit 量化差 2 LSB 以内）。
 fn assert_preview_close(name: &str, p: &GradeParams) {
+    assert_preview_close_lut(name, p, None);
+}
+
+fn assert_preview_close_lut(
+    name: &str,
+    p: &GradeParams,
+    lut: Option<&chroma_color::lut::Lut>,
+) {
     let gpu = match Gpu::new() {
         Ok(g) => g,
         Err(e) => {
@@ -245,9 +263,9 @@ fn assert_preview_close(name: &str, p: &GradeParams) {
             rgb8.push((255 - (x * 5 + y * 9) % 256) as u8);
         }
     }
-    let cpu = cpu_preview(&rgb8, w, h, p, Some(1.0));
+    let cpu = cpu_preview(&rgb8, w, h, p, Some(1.0), lut);
     let gpu_out = gpu
-        .grade_preview(&rgb8, w, h, p, Some(1.0))
+        .grade_preview(&rgb8, w, h, p, Some(1.0), lut)
         .expect("GPU 预览调色失败");
     let mut worst = 0u8;
     for (a, b) in cpu.iter().zip(gpu_out.iter()) {
@@ -328,5 +346,41 @@ fn parity_local_brush_preview() {
         ..Default::default()
     });
     assert_preview_close("local-brush", &p);
+}
+
+/// 1D 胶片 LUT 在 GPU 预览路径上与 CPU 一致。
+#[test]
+fn parity_lut_1d_preview() {
+    let lut = chroma_color::lut::Lut::parse(
+        "LUT_1D_SIZE 4\n0 0 0\n0.2 0.3 0.4\n0.7 0.6 0.5\n1 1 1\n",
+    )
+    .expect("解析 1D LUT 失败");
+    let mut p = basic_params();
+    p.lut.path = "test-1d.cube".into();
+    p.lut.strength = 80.0;
+    assert_preview_close_lut("lut-1d", &p, Some(&lut));
+}
+
+/// 3D 胶片 LUT（含非默认输入域）在 GPU 预览路径上与 CPU 一致。
+#[test]
+fn parity_lut_3d_preview() {
+    // DOMAIN_MAX 取 0.9，顺带验证归一化与 CPU 的 norm 一致。
+    let mut text = String::from("TITLE \"test\"\nLUT_3D_SIZE 3\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 0.9 0.9 0.9\n");
+    for b in 0..3 {
+        for g in 0..3 {
+            for r in 0..3 {
+                // 轻微偏色，确保不是恒等表。
+                let rf = r as f32 / 2.0 * 0.9;
+                let gf = (g as f32 / 2.0) * 0.8 + 0.1;
+                let bf = (b as f32 / 2.0) * 0.7 + 0.2;
+                text.push_str(&format!("{rf:.4} {gf:.4} {bf:.4}\n"));
+            }
+        }
+    }
+    let lut = chroma_color::lut::Lut::parse(&text).expect("解析 3D LUT 失败");
+    let mut p = basic_params();
+    p.lut.path = "test-3d.cube".into();
+    p.lut.strength = 65.0;
+    assert_preview_close_lut("lut-3d", &p, Some(&lut));
 }
 
