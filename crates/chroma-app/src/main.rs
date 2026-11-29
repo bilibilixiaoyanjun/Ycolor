@@ -380,18 +380,20 @@ fn hit_timeline_clip(
 mod theme {
     use eframe::egui::Color32;
 
-    pub const VIEW: Color32 = Color32::from_rgb(0, 0, 0);
-    pub const PANEL: Color32 = Color32::from_rgb(28, 28, 28);
-    pub const RAIL: Color32 = Color32::from_rgb(21, 21, 21);
-    pub const TEXT: Color32 = Color32::from_rgb(236, 236, 236);
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(202, 202, 202);
-    pub const TEXT_MUTE: Color32 = Color32::from_rgb(138, 138, 138);
-    pub const TRACK: Color32 = Color32::from_rgb(92, 92, 92);
-    pub const KNOB: Color32 = Color32::from_rgb(30, 30, 30);
-    pub const KNOB_RING: Color32 = Color32::from_rgb(206, 206, 206);
-    pub const ACCENT: Color32 = Color32::from_rgb(52, 118, 224);
-    pub const LINE: Color32 = Color32::from_rgb(46, 46, 46);
-    pub const CHIP: Color32 = Color32::from_rgb(44, 44, 44);
+    pub const VIEW: Color32 = Color32::from_rgb(10, 10, 12);
+    pub const HEAD: Color32 = Color32::from_rgb(23, 23, 26);
+    pub const PANEL: Color32 = Color32::from_rgb(23, 23, 26);
+    pub const RAIL: Color32 = Color32::from_rgb(19, 19, 22);
+    pub const TEXT: Color32 = Color32::from_rgb(240, 240, 242);
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(201, 201, 207);
+    pub const TEXT_MUTE: Color32 = Color32::from_rgb(138, 138, 146);
+    pub const TRACK: Color32 = Color32::from_rgb(92, 92, 100);
+    pub const KNOB: Color32 = Color32::from_rgb(28, 28, 32);
+    pub const KNOB_RING: Color32 = Color32::from_rgb(208, 208, 212);
+    pub const ACCENT: Color32 = Color32::from_rgb(47, 123, 255);
+    pub const LINE: Color32 = Color32::from_rgb(42, 42, 48);
+    pub const CHIP: Color32 = Color32::from_rgb(35, 35, 39);
+    pub const CHIP_HOVER: Color32 = Color32::from_rgb(45, 45, 51);
 }
 
 /// 右侧竖向工具轨的页面。
@@ -2330,7 +2332,7 @@ impl ChromaApp {
         }
     }
 
-    /// 左侧素材库：本项目导入过的媒体路径，点一下重新加回时间轴。
+    /// 左侧素材库：顶部导入卡片 + 本项目导入过的媒体路径。
     fn media_panel(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
 
@@ -2343,39 +2345,100 @@ impl ChromaApp {
                 left: 14.0,
                 right: 14.0,
                 top: 12.0,
-                bottom: 8.0,
+                bottom: 10.0,
             });
         egui::SidePanel::left("media")
-            .exact_width(214.0)
+            .exact_width(236.0)
             .resizable(false)
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("素材库")
+                        egui::RichText::new("媒体")
                             .size(15.0)
                             .color(theme::TEXT),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill(ui, "导入…", true).clicked() {
+                        if pill(ui, "＋ 导入", true).clicked() {
                             import = true;
                         }
                     });
                 });
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new("点击素材重新加入时间轴")
-                        .size(10.5)
-                        .color(theme::TEXT_MUTE),
+                ui.add_space(10.0);
+
+                // 导入卡片：整块可点，和参考图的「导入素材」区域一致。
+                let (card, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 96.0),
+                    egui::Sense::click(),
                 );
-                ui.add_space(8.0);
+                let hover = resp.hovered();
+                let painter = ui.painter().clone();
+                painter.rect_filled(
+                    card,
+                    10.0,
+                    if hover { theme::CHIP_HOVER } else { theme::CHIP },
+                );
+                painter.rect_stroke(
+                    card,
+                    10.0,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if hover { theme::TEXT_MUTE } else { theme::LINE },
+                    ),
+                );
+                let icon_c = card.center() - egui::vec2(22.0, 8.0);
+                let s = egui::Stroke::new(1.4_f32, theme::TEXT_DIM);
+                painter.circle_stroke(icon_c, 9.0, s);
+                painter.line_segment(
+                    [icon_c + egui::vec2(-4.5, 0.0), icon_c + egui::vec2(4.5, 0.0)],
+                    s,
+                );
+                painter.line_segment(
+                    [icon_c + egui::vec2(0.0, -4.5), icon_c + egui::vec2(0.0, 4.5)],
+                    s,
+                );
+                painter.text(
+                    icon_c + egui::vec2(16.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "导入",
+                    egui::FontId::proportional(14.0),
+                    theme::TEXT,
+                );
+                painter.text(
+                    card.center() + egui::vec2(0.0, 20.0),
+                    egui::Align2::CENTER_CENTER,
+                    "视频、图片，可拖入或点击选择",
+                    egui::FontId::proportional(10.5),
+                    theme::TEXT_MUTE,
+                );
+                if resp.clicked() {
+                    import = true;
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("素材")
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}", self.media.len()))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTE),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("media-list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.media.is_empty() {
+                            ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new("还没有素材，点右上角导入。")
+                                egui::RichText::new("还没有素材，点上方导入。")
                                     .size(11.5)
                                     .color(theme::TEXT_MUTE),
                             );
@@ -2389,31 +2452,38 @@ impl ChromaApp {
                             let color = if exists {
                                 theme::TEXT_DIM
                             } else {
-                                egui::Color32::from_rgb(214, 96, 96)
+                                egui::Color32::from_rgb(224, 100, 100)
                             };
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&name).size(12.5).color(color),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(path);
+                            let (row, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 40.0),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(row, 7.0, theme::CHIP);
+                            }
+                            ui.painter().text(
+                                egui::pos2(row.left() + 8.0, row.top() + 6.0),
+                                egui::Align2::LEFT_TOP,
+                                truncate(&name, 17),
+                                egui::FontId::proportional(12.5),
+                                color,
+                            );
+                            ui.painter().text(
+                                egui::pos2(row.left() + 8.0, row.bottom() - 7.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                truncate(path, 24),
+                                egui::FontId::proportional(9.5),
+                                theme::TEXT_MUTE,
+                            );
                             if resp.clicked() {
                                 add = Some(PathBuf::from(path));
                             }
-                            resp.context_menu(|ui| {
+                            resp.on_hover_text(path).context_menu(|ui| {
                                 if ui.button("从素材库移除").clicked() {
                                     remove = Some(i);
                                     ui.close_menu();
                                 }
                             });
-                            ui.label(
-                                egui::RichText::new(path.as_str())
-                                    .size(9.5)
-                                    .color(theme::TEXT_MUTE),
-                            );
-                            ui.add_space(6.0);
                         }
                     });
             });
@@ -2874,81 +2944,81 @@ impl ChromaApp {
 
     // ---------- 界面 ----------
 
-    /// 最右侧的竖向工具轨：图标 + 中文标签，当前页高亮成蓝色圆角块。
-    fn tool_rail(&mut self, ctx: &eframe::egui::Context) {
+    /// 顶部导航：品牌 + 图标标签页（亮度/颜色/…），点击切换右侧参数页。
+    fn top_nav(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
+
         let frame = egui::Frame::none()
-            .fill(theme::RAIL)
+            .fill(theme::HEAD)
             .inner_margin(egui::Margin {
-                left: 7.0,
-                right: 7.0,
-                top: 10.0,
-                bottom: 6.0,
+                left: 16.0,
+                right: 16.0,
+                top: 7.0,
+                bottom: 7.0,
             });
-        egui::SidePanel::right("rail")
-            .exact_width(86.0)
-            .resizable(false)
+        egui::TopBottomPanel::top("top-nav")
+            .exact_height(58.0)
             .frame(frame)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                // 窗口不高时（笔记本小屏、窗口被拉矮）11 项放不下，
-                // 固定 54px 会把末尾的 LUT / 预设裁掉，所以行高按可用高度自适应，
-                // 压到 40px 仍放不下时再交给滚动条。
-                let rows = RAIL_ITEMS.len() as f32;
-                let gap = ui.spacing().item_spacing.y * (rows - 1.0);
-                let row_h = ((ui.available_height() - gap) / rows).clamp(40.0, 54.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        for (page, label) in RAIL_ITEMS {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), row_h),
-                                egui::Sense::click(),
-                            );
-                            let active = self.page == page;
-                            // 悬停与选中都用缓出曲线过渡，避免高亮突然跳变。
-                            let hover = ctx.animate_bool_with_time_and_easing(
-                                egui::Id::new(("rail-hover", label)),
-                                resp.hovered(),
-                                0.12,
-                                egui::emath::easing::cubic_out,
-                            );
-                            let on = ctx.animate_bool_with_time_and_easing(
-                                egui::Id::new(("rail-on", label)),
-                                active,
-                                0.18,
-                                egui::emath::easing::cubic_out,
-                            );
-                            let painter = ui.painter().clone();
-                            let bg = lerp_color(
-                                egui::Color32::TRANSPARENT,
-                                egui::Color32::from_rgb(38, 38, 38),
-                                hover,
-                            );
-                            let bg = lerp_color(bg, theme::ACCENT, on);
-                            if bg.a() > 0 {
-                                painter
-                                    .rect_filled(rect.shrink2(egui::vec2(3.0, 3.0)), 12.0, bg);
-                            }
-                            let color = lerp_color(theme::TEXT_MUTE, egui::Color32::WHITE, on);
-                            draw_tool_icon(
-                                &painter,
-                                page,
-                                egui::pos2(rect.center().x, rect.top() + row_h * 0.32),
-                                color,
-                            );
-                            painter.text(
-                                egui::pos2(rect.center().x, rect.top() + row_h * 0.60),
-                                egui::Align2::CENTER_TOP,
-                                label,
-                                egui::FontId::proportional(12.0),
-                                color,
-                            );
-                            if resp.clicked() {
-                                self.page = page;
-                            }
-                        }
-                    });
+                let full = ui.max_rect();
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(full.left(), full.bottom() - 1.0),
+                        egui::vec2(full.width(), 1.0),
+                    ),
+                    0.0,
+                    theme::LINE,
+                );
+
+                ui.horizontal(|ui| {
+                    let (logo, _) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(logo, 7.0, theme::ACCENT);
+                    let c = logo.center();
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![
+                            c + egui::vec2(-3.5, -5.0),
+                            c + egui::vec2(5.0, 0.0),
+                            c + egui::vec2(-3.5, 5.0),
+                        ],
+                        egui::Color32::WHITE,
+                        egui::Stroke::NONE,
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Chroma")
+                            .size(15.0)
+                            .color(theme::TEXT)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("调色台")
+                            .size(10.5)
+                            .color(theme::TEXT_MUTE),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::horizontal()
+                        .id_salt("nav-tabs")
+                        .auto_shrink([false, true])
+                        .max_width(ui.available_width())
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                for (page, label) in RAIL_ITEMS {
+                                    if nav_tab(ui, page, label, self.page == page).clicked() {
+                                        self.page = page;
+                                    }
+                                }
+                            });
+                        });
+                });
             });
     }
 
@@ -2958,21 +3028,25 @@ impl ChromaApp {
         let frame = egui::Frame::none()
             .fill(theme::PANEL)
             .inner_margin(egui::Margin {
-                left: 22.0,
-                right: 22.0,
-                top: 12.0,
-                bottom: 6.0,
+                left: 16.0,
+                right: 16.0,
+                top: 14.0,
+                bottom: 8.0,
             });
         let mut changed = false;
         egui::SidePanel::right("params")
-            .exact_width(366.0)
+            .exact_width(322.0)
             .resizable(false)
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let (mark, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(mark, 1.5, theme::ACCENT);
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(page_title(self.page))
-                            .size(17.0)
+                            .size(14.0)
                             .color(theme::TEXT),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2982,6 +3056,8 @@ impl ChromaApp {
                     });
                 });
                 ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
                 // 切页时内容淡入并轻微上移，用三次缓出曲线收尾。
                 if self.page != self.page_seen {
                     self.page_seen = self.page;
@@ -4216,38 +4292,49 @@ impl ChromaApp {
             .fill(theme::RAIL)
             .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
             .inner_margin(egui::Margin {
-                left: 14.0,
-                right: 14.0,
-                top: 8.0,
-                bottom: 8.0,
+                left: 12.0,
+                right: 12.0,
+                top: 6.0,
+                bottom: 10.0,
             });
         egui::TopBottomPanel::bottom("timeline")
             .resizable(false)
-            .exact_height(76.0 + rows as f32 * TRACK_ROW_H + 8.0)
+            .exact_height(58.0 + rows as f32 * TRACK_ROW_H + 8.0)
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let play_label = if self.playing { "暂停" } else { "播放" };
-                    if pill(ui, play_label, true).clicked() {
+                    let playing = self.playing;
+                    if tool_icon(ui, "播放 / 暂停", |p, c| {
+                        draw_play_pause(p, c, playing, theme::TEXT)
+                    })
+                    .clicked()
+                    {
                         if self.playing {
                             self.playing = false;
                         } else {
                             if self.playhead >= total - 1e-6 {
                                 self.playhead = 0.0;
+                                self.reset_play_position();
                             }
                             self.playing = true;
                         }
                     }
-                    if pill(ui, "← 帧", true).clicked() {
+                    if tool_icon(ui, "上一帧", |p, c| draw_step(p, c, false, theme::TEXT_DIM)).clicked()
+                    {
                         self.step_frame(-1);
                     }
-                    if pill(ui, "帧 →", true).clicked() {
+                    if tool_icon(ui, "下一帧", |p, c| draw_step(p, c, true, theme::TEXT_DIM)).clicked()
+                    {
                         self.step_frame(1);
                     }
-                    if pill(ui, "分割", self.project.top_clip_at(self.playhead).is_some()).clicked() {
+                    if tool_icon(ui, "在播放头分割", |p, c| draw_split(p, c, theme::TEXT_DIM)).clicked()
+                        && self.project.top_clip_at(self.playhead).is_some()
+                    {
                         self.split_at_playhead(ctx);
                     }
-                    if pill(ui, "删除", self.selected.is_some()).clicked() {
+                    if tool_icon(ui, "删除选中片段", |p, c| draw_trash(p, c, theme::TEXT_DIM)).clicked()
+                        && self.selected.is_some()
+                    {
                         self.delete_selected();
                     }
                     ui.separator();
@@ -4257,7 +4344,7 @@ impl ChromaApp {
                             fmt_time(self.playhead),
                             fmt_time(total)
                         ))
-                        .size(13.0)
+                        .size(12.5)
                         .color(theme::TEXT_DIM),
                     );
                     ui.separator();
@@ -4266,7 +4353,7 @@ impl ChromaApp {
                             "{}×{} · {:.2}fps",
                             self.project.width, self.project.height, self.project.fps
                         ))
-                        .size(12.5)
+                        .size(11.5)
                         .color(theme::TEXT_MUTE),
                     );
 
@@ -4338,7 +4425,7 @@ impl ChromaApp {
                     }
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
                 // 时间轴条：V1 在最下方，向上可以拖出新轨道。
                 let rows = self.project.timeline_rows();
@@ -4348,28 +4435,58 @@ impl ChromaApp {
                     egui::Sense::click_and_drag(),
                 );
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(13, 13, 13));
+                painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(25, 25, 28));
                 // 拖动时间轴时先不重开解码流（每帧重启 ffmpeg 太浪费）。
                 self.scrubbing = resp.dragged();
 
-                // 左侧留出轨道名，右侧是时间轴内容区。
-                let x0 = rect.left() + 30.0;
-                let track_w = (rect.width() - 30.0).max(1.0);
+                // 左侧留出轨道头，右侧是时间轴内容区。
+                let x0 = rect.left() + 50.0;
+                let track_w = (rect.width() - 50.0).max(1.0);
                 let time_to_x = |t: f64| x0 + (t / total).clamp(0.0, 1.0) as f32 * track_w;
                 let x_to_time = |x: f32| (((x - x0) / track_w) as f64 * total).clamp(0.0, total);
 
                 for row in 0..rows {
                     let y = rect.bottom() - (row + 1) as f32 * TRACK_ROW_H;
-                    let band = egui::Rect::from_min_size(
-                        egui::pos2(rect.left(), y),
-                        egui::vec2(rect.width(), TRACK_ROW_H),
-                    );
                     if row % 2 == 0 {
-                        painter.rect_filled(band, 0.0, egui::Color32::from_rgb(17, 17, 17));
+                        let band = egui::Rect::from_min_size(
+                            egui::pos2(x0, y),
+                            egui::vec2(track_w, TRACK_ROW_H),
+                        );
+                        painter.rect_filled(band, 0.0, egui::Color32::from_rgb(30, 30, 34));
                     }
+                    painter.line_segment(
+                        [egui::pos2(x0, y), egui::pos2(rect.right(), y)],
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 36, 41)),
+                    );
+                }
+
+                // 轨道头：深一层底色 + 右分隔线，标签压在它上面。
+                let head = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.left() + 46.0, rect.bottom()),
+                );
+                painter.rect_filled(
+                    head,
+                    egui::Rounding {
+                        nw: 8.0,
+                        sw: 8.0,
+                        ne: 0.0,
+                        se: 0.0,
+                    },
+                    egui::Color32::from_rgb(32, 32, 37),
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left() + 46.0, rect.top() + 4.0),
+                        egui::pos2(rect.left() + 46.0, rect.bottom() - 4.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, theme::LINE),
+                );
+                for row in 0..rows {
+                    let y = rect.bottom() - (row + 1) as f32 * TRACK_ROW_H;
                     let used = self.project.clips.iter().any(|c| c.track == row);
                     painter.text(
-                        egui::pos2(rect.left() + 6.0, y + TRACK_ROW_H / 2.0),
+                        egui::pos2(rect.left() + 14.0, y + TRACK_ROW_H / 2.0),
                         egui::Align2::LEFT_CENTER,
                         format!("V{}", row + 1),
                         egui::FontId::proportional(11.0),
@@ -4388,9 +4505,9 @@ impl ChromaApp {
                     );
                     let selected = self.selected == Some(i);
                     let fill = if selected {
-                        egui::Color32::from_rgb(36, 72, 150)
+                        egui::Color32::from_rgb(35, 74, 143)
                     } else {
-                        egui::Color32::from_rgb(46, 46, 46)
+                        egui::Color32::from_rgb(45, 45, 52)
                     };
                     painter.rect_filled(bar, 6.0, fill);
                     painter.rect_stroke(
@@ -4399,9 +4516,9 @@ impl ChromaApp {
                         egui::Stroke::new(
                             1.0_f32,
                             if selected {
-                                egui::Color32::from_rgb(170, 205, 255)
+                                egui::Color32::from_rgb(91, 157, 255)
                             } else {
-                                egui::Color32::from_rgb(66, 66, 66)
+                                egui::Color32::from_rgb(64, 64, 72)
                             },
                         ),
                     );
@@ -4433,11 +4550,41 @@ impl ChromaApp {
                 }
 
                 if self.project.clips.is_empty() {
+                    let c = egui::pos2(x0 + track_w * 0.5, rect.center().y);
+                    // 小胶片图标 + 参考图的空态提示。
+                    let ic = egui::Rect::from_center_size(
+                        c - egui::vec2(0.0, 18.0),
+                        egui::vec2(22.0, 16.0),
+                    );
+                    painter.rect_stroke(
+                        ic,
+                        3.0,
+                        egui::Stroke::new(1.2_f32, theme::TEXT_MUTE),
+                    );
+                    for i in 0..3 {
+                        let x = ic.left() + 4.0 + i as f32 * 7.0;
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(
+                                egui::pos2(x, ic.top() + 5.0),
+                                egui::vec2(3.0, 3.0),
+                            ),
+                            0.5,
+                            theme::TEXT_MUTE,
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(
+                                egui::pos2(x, ic.bottom() - 5.0),
+                                egui::vec2(3.0, 3.0),
+                            ),
+                            0.5,
+                            theme::TEXT_MUTE,
+                        );
+                    }
                     painter.text(
-                        rect.center(),
+                        c,
                         egui::Align2::CENTER_CENTER,
-                        "导入视频后，片段会出现在这里（拖动片段换位置/轨道，分割与裁剪）",
-                        egui::FontId::proportional(13.0),
+                        "素材拖拽到这里，开始你的大作吧～",
+                        egui::FontId::proportional(12.5),
                         theme::TEXT_MUTE,
                     );
                 }
@@ -4541,7 +4688,7 @@ impl ChromaApp {
     fn status_bar(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
         let frame = egui::Frame::none()
-            .fill(egui::Color32::from_rgb(16, 16, 16))
+            .fill(theme::RAIL)
             .inner_margin(egui::Margin {
                 left: 14.0,
                 right: 14.0,
@@ -4588,7 +4735,7 @@ impl ChromaApp {
             });
     }
 
-    /// 中央预览：画面 + 顶部悬浮工具条 + 左上角直方图。
+    /// 中央预览：标题条 + 画面 + 底部播放控制 + 左上角直方图。
     fn preview_panel(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
 
@@ -4605,10 +4752,32 @@ impl ChromaApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let painter = ui.painter().clone();
-                let bar = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 54.0));
+                // 顶部标题条 + 底部播放控制条，与参考图的播放器一致。
+                let bar = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 44.0));
+                let ctrl = egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), rect.bottom() - 46.0),
+                    egui::vec2(rect.width(), 46.0),
+                );
                 let area = egui::Rect::from_min_max(
-                    rect.min + egui::vec2(16.0, 54.0),
-                    rect.max - egui::vec2(16.0, 10.0),
+                    rect.min + egui::vec2(16.0, bar.height() + 12.0),
+                    egui::pos2(rect.right() - 16.0, ctrl.top() - 10.0),
+                );
+                painter.rect_filled(bar, 0.0, theme::HEAD);
+                painter.rect_filled(ctrl, 0.0, theme::HEAD);
+                let line = egui::Stroke::new(1.0_f32, theme::LINE);
+                painter.line_segment(
+                    [
+                        egui::pos2(bar.left(), bar.bottom() - 0.5),
+                        egui::pos2(bar.right(), bar.bottom() - 0.5),
+                    ],
+                    line,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(ctrl.left(), ctrl.top() + 0.5),
+                        egui::pos2(ctrl.right(), ctrl.top() + 0.5),
+                    ],
+                    line,
                 );
 
                 // 画面
@@ -4757,87 +4926,255 @@ impl ChromaApp {
                     }
                 }
 
-                // 播放时间
-                if self.has_video() {
-                    painter.text(
-                        egui::pos2(area.center().x, area.bottom()),
-                        egui::Align2::CENTER_BOTTOM,
-                        format!(
-                            "{} / {}",
-                            fmt_time(self.playhead),
-                            fmt_time(self.project.total_duration())
-                        ),
-                        egui::FontId::proportional(12.0),
-                        theme::TEXT_MUTE,
-                    );
+                // ---- 顶部标题条 ----
+                let ty = bar.center().y;
+                let back_rect = egui::Rect::from_center_size(
+                    egui::pos2(bar.left() + 24.0, ty),
+                    egui::vec2(28.0, 28.0),
+                );
+                let back = ui.interact(back_rect, ui.id().with("strip-back"), egui::Sense::click());
+                if back.hovered() {
+                    painter.rect_filled(back_rect, 7.0, theme::CHIP);
                 }
-
-                // ---- 顶部悬浮工具条 ----
-                let cy = bar.center().y;
-
-                let back_c = egui::pos2(bar.left() + 30.0, cy);
-                if round_button(ui, back_c, "btn-back", &painter).clicked() {
+                draw_back(&painter, back_rect.center(), theme::TEXT_DIM);
+                if back.clicked() {
                     self.menu = if self.menu == Some(Menu::Open) {
                         None
                     } else {
                         Some(Menu::Open)
                     };
-                    self.menu_pos = egui::pos2(bar.left() + 14.0, bar.bottom() + 2.0);
+                    self.menu_pos = egui::pos2(bar.left() + 8.0, bar.bottom() + 2.0);
                 }
-                draw_back(&painter, back_c, egui::Color32::from_gray(240));
 
-                let name = if let Some(p) = &self.img_path {
+                let title = if !self.project_name.is_empty() {
+                    self.project_name.clone()
+                } else if let Some(p) = &self.img_path {
                     p.file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default()
-                } else if let Some(c) = self.project.clips.first() {
-                    c.display_name()
                 } else {
-                    String::new()
+                    "未命名项目".to_string()
                 };
-                if !name.is_empty() {
-                    painter.text(
-                        egui::pos2(bar.left() + 58.0, cy),
-                        egui::Align2::LEFT_CENTER,
-                        truncate(&name, (bar.width() * 0.35 / 8.0) as usize),
-                        egui::FontId::proportional(13.0),
-                        theme::TEXT_MUTE,
-                    );
-                }
+                let clip_name = self
+                    .selected
+                    .or_else(|| {
+                        if self.has_video() {
+                            self.project.top_clip_at(self.playhead).map(|(i, _)| i)
+                        } else {
+                            None
+                        }
+                    })
+                    .and_then(|i| self.project.clips.get(i))
+                    .map(|c| c.display_name())
+                    .unwrap_or_default();
+                let head = if clip_name.is_empty() {
+                    title
+                } else {
+                    format!("{title}  ·  {clip_name}")
+                };
+                painter.text(
+                    egui::pos2(bar.left() + 48.0, ty),
+                    egui::Align2::LEFT_CENTER,
+                    truncate(&head, ((bar.width() * 0.55) / 8.0) as usize),
+                    egui::FontId::proportional(13.0),
+                    theme::TEXT,
+                );
 
-                let more_c = egui::pos2(bar.right() - 30.0, cy);
-                if round_button(ui, more_c, "btn-more", &painter).clicked() {
-                    self.menu = if self.menu == Some(Menu::More) {
-                        None
-                    } else {
-                        Some(Menu::More)
-                    };
-                    self.menu_pos = egui::pos2(bar.right() - 200.0, bar.bottom() + 2.0);
+                // 右侧：撤销、更多、导出
+                let undo_rect = egui::Rect::from_center_size(
+                    egui::pos2(bar.right() - 20.0 - 68.0 - 34.0 - 34.0, ty),
+                    egui::vec2(28.0, 28.0),
+                );
+                let undo = ui.interact(undo_rect, ui.id().with("strip-undo"), egui::Sense::click());
+                if undo.hovered() {
+                    painter.rect_filled(undo_rect, 7.0, theme::CHIP);
                 }
-                draw_more(&painter, more_c, egui::Color32::from_gray(235));
-
-                let done_c = egui::pos2(bar.right() - 76.0, cy);
-                let done = round_button(ui, done_c, "btn-export", &painter);
-                painter.circle_filled(done_c, 17.0, egui::Color32::WHITE);
-                draw_check(&painter, done_c, egui::Color32::from_rgb(18, 18, 18));
-                if done.clicked() {
-                    self.menu = if self.menu == Some(Menu::Export) {
-                        None
-                    } else {
-                        Some(Menu::Export)
-                    };
-                    self.menu_pos = egui::pos2(bar.right() - 232.0, bar.bottom() + 2.0);
-                }
-
-                let undo_c = egui::pos2(bar.right() - 126.0, cy);
-                if round_button(ui, undo_c, "btn-undo", &painter).clicked() {
+                draw_undo(&painter, undo_rect.center(), theme::TEXT_DIM);
+                if undo.clicked() {
                     self.params = GradeParams::default();
                     self.lut = None;
                     self.dirty = true;
                     self.video_tex_key = None;
                     self.status = "参数已重置".to_string();
                 }
-                draw_undo(&painter, undo_c, egui::Color32::from_gray(235));
+
+                let more_rect = egui::Rect::from_center_size(
+                    egui::pos2(bar.right() - 20.0 - 68.0 - 17.0, ty),
+                    egui::vec2(28.0, 28.0),
+                );
+                let more = ui.interact(more_rect, ui.id().with("strip-more"), egui::Sense::click());
+                if more.hovered() {
+                    painter.rect_filled(more_rect, 7.0, theme::CHIP);
+                }
+                draw_more(&painter, more_rect.center(), theme::TEXT_DIM);
+                if more.clicked() {
+                    self.menu = if self.menu == Some(Menu::More) {
+                        None
+                    } else {
+                        Some(Menu::More)
+                    };
+                    self.menu_pos = egui::pos2(bar.right() - 220.0, bar.bottom() + 2.0);
+                }
+
+                let done_rect = egui::Rect::from_center_size(
+                    egui::pos2(bar.right() - 20.0 - 32.0, ty),
+                    egui::vec2(64.0, 26.0),
+                );
+                let done = ui.interact(done_rect, ui.id().with("strip-export"), egui::Sense::click());
+                painter.rect_filled(
+                    done_rect,
+                    13.0,
+                    if done.hovered() {
+                        egui::Color32::from_rgb(70, 140, 255)
+                    } else {
+                        theme::ACCENT
+                    },
+                );
+                painter.text(
+                    done_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "导出",
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::WHITE,
+                );
+                if done.clicked() {
+                    self.menu = if self.menu == Some(Menu::Export) {
+                        None
+                    } else {
+                        Some(Menu::Export)
+                    };
+                    self.menu_pos = egui::pos2(bar.right() - 240.0, bar.bottom() + 2.0);
+                }
+
+                // ---- 底部播放控制 ----
+                let cy = ctrl.center().y;
+                if self.has_video() {
+                    painter.text(
+                        egui::pos2(ctrl.left() + 16.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!(
+                            "{}×{} · {:.0}fps",
+                            self.project.width, self.project.height, self.project.fps
+                        ),
+                        egui::FontId::proportional(11.0),
+                        theme::TEXT_MUTE,
+                    );
+                }
+
+                let cc = ctrl.center().x;
+                let prev_rect = egui::Rect::from_center_size(
+                    egui::pos2(cc - 54.0, cy),
+                    egui::vec2(28.0, 28.0),
+                );
+                let prev = ui.interact(prev_rect, ui.id().with("ctrl-prev"), egui::Sense::click());
+                if prev.hovered() {
+                    painter.rect_filled(prev_rect, 7.0, theme::CHIP);
+                }
+                draw_step(&painter, prev_rect.center(), false, theme::TEXT_DIM);
+                if prev.clicked() && self.has_video() {
+                    self.step_frame(-1);
+                }
+
+                let play_rect = egui::Rect::from_center_size(
+                    egui::pos2(cc - 18.0, cy),
+                    egui::vec2(32.0, 32.0),
+                );
+                let play = ui.interact(play_rect, ui.id().with("ctrl-play"), egui::Sense::click());
+                painter.circle_filled(
+                    play_rect.center(),
+                    15.0,
+                    if play.hovered() {
+                        egui::Color32::from_gray(228)
+                    } else {
+                        egui::Color32::WHITE
+                    },
+                );
+                if self.playing {
+                    let c = play_rect.center();
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(c + egui::vec2(-4.5, -5.5), egui::vec2(3.0, 11.0)),
+                        1.0,
+                        egui::Color32::from_rgb(16, 16, 18),
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(c + egui::vec2(1.5, -5.5), egui::vec2(3.0, 11.0)),
+                        1.0,
+                        egui::Color32::from_rgb(16, 16, 18),
+                    );
+                } else {
+                    let c = play_rect.center();
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            c + egui::vec2(-4.0, -6.0),
+                            c + egui::vec2(6.0, 0.0),
+                            c + egui::vec2(-4.0, 6.0),
+                        ],
+                        egui::Color32::from_rgb(16, 16, 18),
+                        egui::Stroke::NONE,
+                    ));
+                }
+                if play.clicked() && self.has_video() {
+                    if self.playing {
+                        self.playing = false;
+                    } else {
+                        let total = self.project.total_duration();
+                        if self.playhead >= total - 1e-6 {
+                            self.playhead = 0.0;
+                            self.reset_play_position();
+                        }
+                        self.playing = true;
+                    }
+                }
+
+                let next_rect = egui::Rect::from_center_size(
+                    egui::pos2(cc + 18.0, cy),
+                    egui::vec2(28.0, 28.0),
+                );
+                let next = ui.interact(next_rect, ui.id().with("ctrl-next"), egui::Sense::click());
+                if next.hovered() {
+                    painter.rect_filled(next_rect, 7.0, theme::CHIP);
+                }
+                draw_step(&painter, next_rect.center(), true, theme::TEXT_DIM);
+                if next.clicked() && self.has_video() {
+                    self.step_frame(1);
+                }
+
+                if self.has_video() {
+                    painter.text(
+                        egui::pos2(cc + 44.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!(
+                            "{} / {}",
+                            fmt_time(self.playhead),
+                            fmt_time(self.project.total_duration())
+                        ),
+                        egui::FontId::proportional(12.0),
+                        theme::TEXT_DIM,
+                    );
+                }
+
+                let zoom_rect = egui::Rect::from_center_size(
+                    egui::pos2(ctrl.right() - 34.0, cy),
+                    egui::vec2(48.0, 26.0),
+                );
+                let zoom = ui.interact(zoom_rect, ui.id().with("ctrl-zoom"), egui::Sense::click());
+                if zoom.hovered() {
+                    painter.rect_filled(zoom_rect, 7.0, theme::CHIP);
+                }
+                painter.text(
+                    zoom_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", self.zoom * 100.0),
+                    egui::FontId::proportional(11.0),
+                    if (self.zoom - 1.0).abs() > 0.005 {
+                        theme::TEXT_DIM
+                    } else {
+                        theme::TEXT_MUTE
+                    },
+                );
+                if zoom.clicked() {
+                    self.reset_view();
+                }
             });
     }
 
@@ -5150,16 +5487,17 @@ impl eframe::App for ChromaApp {
             self.render_image_preview(ctx);
         }
 
+        // 顶部：导航标签（切线页）
+        self.top_nav(ctx);
         // 底部：状态条 + 时间轴（横贯整个窗口）
         self.status_bar(ctx);
         if self.has_video() {
             self.timeline_panel(ctx);
         }
-        // 右侧：参数面板 + 工具轨
+        // 左侧：素材库；右侧：参数面板
         self.media_panel(ctx);
-        self.tool_rail(ctx);
         self.param_panel(ctx);
-        // 中间：预览 + 悬浮工具条 + 直方图
+        // 中间：预览 + 播放控制 + 直方图
         self.preview_panel(ctx);
         // 弹层菜单
         self.menus(ctx);
@@ -5198,12 +5536,20 @@ fn apply_style(ctx: &eframe::egui::Context) {
     style.visuals = egui::Visuals::dark();
     style.visuals.override_text_color = Some(theme::TEXT);
     style.visuals.panel_fill = theme::PANEL;
-    style.visuals.window_fill = theme::PANEL;
-    style.visuals.extreme_bg_color = egui::Color32::from_rgb(18, 18, 18);
-    style.visuals.faint_bg_color = egui::Color32::from_rgb(40, 40, 40);
+    style.visuals.window_fill = theme::HEAD;
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(13, 13, 15);
+    style.visuals.faint_bg_color = theme::CHIP;
     style.visuals.selection.bg_fill = theme::ACCENT;
     style.visuals.widgets.inactive.bg_fill = theme::CHIP;
     style.visuals.widgets.inactive.weak_bg_fill = theme::CHIP;
+    style.visuals.widgets.inactive.fg_stroke =
+        egui::Stroke::new(1.0_f32, theme::TEXT_DIM);
+    style.visuals.widgets.hovered.bg_fill = theme::CHIP_HOVER;
+    style.visuals.widgets.hovered.weak_bg_fill = theme::CHIP_HOVER;
+    style.visuals.widgets.hovered.fg_stroke =
+        egui::Stroke::new(1.0_f32, theme::TEXT);
+    style.visuals.widgets.active.bg_fill = theme::CHIP_HOVER;
+    style.visuals.widgets.active.weak_bg_fill = theme::CHIP_HOVER;
     for w in [
         &mut style.visuals.widgets.inactive,
         &mut style.visuals.widgets.hovered,
@@ -5213,7 +5559,8 @@ fn apply_style(ctx: &eframe::egui::Context) {
         w.rounding = egui::Rounding::same(8.0);
     }
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 22.0;
     ctx.set_style(style);
 }
 
@@ -6033,6 +6380,44 @@ fn page_title(page: ToolPage) -> &'static str {
     }
 }
 
+/// 顶部导航的一个标签：圆角图标块 + 小字标签。
+fn nav_tab(
+    ui: &mut eframe::egui::Ui,
+    page: ToolPage,
+    label: &str,
+    active: bool,
+) -> eframe::egui::Response {
+    use eframe::egui;
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(62.0, 42.0), egui::Sense::click());
+    let painter = ui.painter().clone();
+    let tile = egui::Rect::from_center_size(
+        rect.center() - egui::vec2(0.0, 7.0),
+        egui::vec2(27.0, 27.0),
+    );
+    if active {
+        painter.rect_filled(tile, 8.0, theme::ACCENT);
+    } else if resp.hovered() {
+        painter.rect_filled(tile, 8.0, theme::CHIP_HOVER);
+    }
+    let color = if active {
+        egui::Color32::WHITE
+    } else if resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::TEXT_DIM
+    };
+    draw_tool_icon(&painter, page, tile.center(), color);
+    painter.text(
+        egui::pos2(rect.center().x, tile.bottom() + 2.0),
+        egui::Align2::CENTER_TOP,
+        label,
+        egui::FontId::proportional(11.0),
+        color,
+    );
+    resp
+}
+
 /// 工具轨上的线性小图标（不依赖字体里的符号）。
 fn draw_tool_icon(
     painter: &eframe::egui::Painter,
@@ -6125,21 +6510,6 @@ fn draw_tool_icon(
     }
 }
 
-fn round_button(
-    ui: &eframe::egui::Ui,
-    center: eframe::egui::Pos2,
-    salt: &str,
-    painter: &eframe::egui::Painter,
-) -> eframe::egui::Response {
-    use eframe::egui;
-    let rect = egui::Rect::from_center_size(center, egui::vec2(40.0, 40.0));
-    let resp = ui.interact(rect, ui.id().with(salt), egui::Sense::click());
-    if resp.hovered() {
-        painter.circle_filled(center, 19.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26));
-    }
-    resp
-}
-
 fn draw_back(painter: &eframe::egui::Painter, c: eframe::egui::Pos2, color: eframe::egui::Color32) {
     use eframe::egui;
     let s = egui::Stroke::new(2.0_f32, color);
@@ -6147,11 +6517,105 @@ fn draw_back(painter: &eframe::egui::Painter, c: eframe::egui::Pos2, color: efra
     painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(7.0, 8.0)], s);
 }
 
-fn draw_check(painter: &eframe::egui::Painter, c: eframe::egui::Pos2, color: eframe::egui::Color32) {
+/// 逐帧步进图标：单竖线 + 三角，`forward` 控制方向。
+fn draw_step(
+    painter: &eframe::egui::Painter,
+    c: eframe::egui::Pos2,
+    forward: bool,
+    color: eframe::egui::Color32,
+) {
     use eframe::egui;
-    let s = egui::Stroke::new(2.2_f32, color);
-    painter.line_segment([c + egui::vec2(-7.0, 0.5), c + egui::vec2(-2.0, 6.0)], s);
-    painter.line_segment([c + egui::vec2(-2.0, 6.0), c + egui::vec2(8.0, -6.5)], s);
+    let d = if forward { 1.0 } else { -1.0 };
+    let s = egui::Stroke::new(1.6_f32, color);
+    // 竖线在前进方向一侧，三角指向前进方向。
+    painter.line_segment(
+        [c + egui::vec2(6.0 * d, -5.0), c + egui::vec2(6.0 * d, 5.0)],
+        s,
+    );
+    let tip = c + egui::vec2(4.0 * d, 0.0);
+    let base = c - egui::vec2(4.0 * d, 0.0);
+    painter.add(egui::Shape::convex_polygon(
+        vec![base + egui::vec2(0.0, -5.0), tip, base + egui::vec2(0.0, 5.0)],
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// 时间轴工具条上的图标按钮（28×26，悬停给一层底色）。
+fn tool_icon(
+    ui: &mut eframe::egui::Ui,
+    hint: &str,
+    draw: impl Fn(&eframe::egui::Painter, eframe::egui::Pos2),
+) -> eframe::egui::Response {
+    use eframe::egui;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    let painter = ui.painter().clone();
+    if resp.hovered() {
+        painter.rect_filled(rect, 6.0, theme::CHIP);
+    }
+    draw(&painter, rect.center());
+    resp.on_hover_text(hint)
+}
+
+fn draw_play_pause(
+    painter: &eframe::egui::Painter,
+    c: eframe::egui::Pos2,
+    playing: bool,
+    color: eframe::egui::Color32,
+) {
+    use eframe::egui;
+    if playing {
+        let s = egui::Stroke::new(2.0_f32, color);
+        painter.line_segment([c + egui::vec2(-3.5, -6.0), c + egui::vec2(-3.5, 6.0)], s);
+        painter.line_segment([c + egui::vec2(3.5, -6.0), c + egui::vec2(3.5, 6.0)], s);
+    } else {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                c + egui::vec2(-4.0, -6.0),
+                c + egui::vec2(6.0, 0.0),
+                c + egui::vec2(-4.0, 6.0),
+            ],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
+/// 剪刀图标：分割。
+fn draw_split(
+    painter: &eframe::egui::Painter,
+    c: eframe::egui::Pos2,
+    color: eframe::egui::Color32,
+) {
+    use eframe::egui;
+    let s = egui::Stroke::new(1.4_f32, color);
+    painter.circle_stroke(c + egui::vec2(-3.5, 4.5), 2.2, s);
+    painter.circle_stroke(c + egui::vec2(3.5, 4.5), 2.2, s);
+    painter.line_segment([c + egui::vec2(-5.0, 3.0), c + egui::vec2(5.0, -6.5)], s);
+    painter.line_segment([c + egui::vec2(5.0, 3.0), c + egui::vec2(-5.0, -6.5)], s);
+}
+
+/// 垃圾桶图标：删除片段。
+fn draw_trash(
+    painter: &eframe::egui::Painter,
+    c: eframe::egui::Pos2,
+    color: eframe::egui::Color32,
+) {
+    use eframe::egui;
+    let s = egui::Stroke::new(1.4_f32, color);
+    painter.line_segment([c + egui::vec2(-6.5, -4.5), c + egui::vec2(6.5, -4.5)], s);
+    painter.line_segment([c + egui::vec2(-2.0, -4.5), c + egui::vec2(-2.0, -6.5)], s);
+    painter.line_segment([c + egui::vec2(2.0, -4.5), c + egui::vec2(2.0, -6.5)], s);
+    painter.line_segment([c + egui::vec2(-2.0, -6.5), c + egui::vec2(2.0, -6.5)], s);
+    painter.add(egui::Shape::line(
+        vec![
+            c + egui::vec2(-4.5, -3.0),
+            c + egui::vec2(-3.5, 6.5),
+            c + egui::vec2(3.5, 6.5),
+            c + egui::vec2(4.5, -3.0),
+        ],
+        s,
+    ));
 }
 
 fn draw_more(painter: &eframe::egui::Painter, c: eframe::egui::Pos2, color: eframe::egui::Color32) {
