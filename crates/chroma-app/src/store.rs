@@ -30,8 +30,32 @@ pub fn presets_dir() -> PathBuf {
     sub_dir("presets")
 }
 
+/// 安装器写入的自定义项目目录（放在程序同级的 `paths.json`）。
+#[derive(Deserialize)]
+struct PathsConfig {
+    projects_dir: Option<String>,
+}
+
+/// 项目文件目录的覆盖顺序：环境变量 → 程序同级 paths.json → `%APPDATA%\Chroma\projects`。
+fn custom_projects_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CHROMA_PROJECTS_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(exe.parent()?.join("paths.json")).ok()?;
+    let cfg: PathsConfig = serde_json::from_str(&text).ok()?;
+    cfg.projects_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn projects_dir() -> PathBuf {
-    sub_dir("projects")
+    let dir = custom_projects_dir().unwrap_or_else(|| data_dir().join("projects"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// 素材库里的一条预设。
@@ -159,6 +183,7 @@ pub fn list_projects() -> Vec<ProjectEntry> {
         }
         let project = std::fs::read_to_string(&path)
             .ok()
+            .map(|t| strip_bom(&t).to_string())
             .and_then(|t| serde_json::from_str::<ProjectFile>(&t).ok())
             .unwrap_or_default();
         let name = if project.name.trim().is_empty() {
@@ -212,9 +237,17 @@ pub fn save_project(id: &str, file: &ProjectFile) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| format!("保存失败：{e}"))
 }
 
+/// 去掉 UTF-8 BOM。
+///
+/// 用记事本等编辑器改过工程文件会带上 BOM，serde_json 不认，
+/// 工程就会被当成空项目读出来（再自动保存等于把内容清空）。
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn load_project(id: &str) -> Result<ProjectFile, String> {
     let text = std::fs::read_to_string(project_path(id)).map_err(|e| format!("读取失败：{e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("不是有效的项目文件：{e}"))
+    serde_json::from_str(strip_bom(&text)).map_err(|e| format!("不是有效的项目文件：{e}"))
 }
 
 pub fn delete_project(id: &str) -> Result<(), String> {
@@ -240,5 +273,22 @@ mod tests {
         assert!(list_projects().iter().any(|e| e.id == id));
         delete_project(&id).unwrap();
         assert!(load_project(&id).is_err());
+    }
+
+    /// 记事本改过的工程文件会带 BOM：必须还能正常读出片段，不能当成空项目。
+    #[test]
+    fn project_with_bom_still_loads() {
+        let id = format!("bom{}", std::process::id());
+        let file = ProjectFile {
+            name: "带 BOM 的项目".into(),
+            ..Default::default()
+        };
+        save_project(&id, &file).unwrap();
+        let path = project_path(&id);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(load_project(&id).unwrap().name, "带 BOM 的项目");
+        assert!(list_projects().iter().any(|e| e.id == id && e.name == "带 BOM 的项目"));
+        delete_project(&id).unwrap();
     }
 }

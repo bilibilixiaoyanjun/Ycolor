@@ -1,0 +1,1140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Chroma 剪辑 · 为色彩准确而生的桌面剪辑器</title>
+<meta name="description" content="Chroma 剪辑是一款 Windows 桌面视频剪辑应用：多轨时间轴 + 达芬奇级色彩管理，基于 Rust 与 wgpu，预览与导出共用同一套色彩管线。" />
+<style>
+  :root {
+    --bg: #08090c;
+    --bg-2: #0d0f14;
+    --panel: #11141a;
+    --panel-2: #161a22;
+    --line: #232833;
+    --text: #e9edf5;
+    --mute: #97a0b2;
+    --dim: #6c7486;
+    --accent: #6ee7c8;
+    --accent-2: #f0a868;
+    --accent-3: #7aa2ff;
+    --danger: #ff8b7a;
+    --radius: 14px;
+    --max: 1140px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  /* ---------- 背景光晕 ---------- */
+  .aurora {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    overflow: hidden;
+  }
+  .aurora::before,
+  .aurora::after {
+    content: "";
+    position: absolute;
+    width: 60vw;
+    height: 60vw;
+    border-radius: 50%;
+    filter: blur(90px);
+    opacity: 0.16;
+  }
+  .aurora::before {
+    background: radial-gradient(circle, #26d0a8 0%, transparent 62%);
+    top: -26vw;
+    left: -12vw;
+  }
+  .aurora::after {
+    background: radial-gradient(circle, #e08a3c 0%, transparent 62%);
+    top: -34vw;
+    right: -16vw;
+  }
+
+  .wrap {
+    position: relative;
+    z-index: 1;
+    max-width: var(--max);
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* ---------- 导航 ---------- */
+  header.nav {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    backdrop-filter: blur(14px);
+    background: rgba(8, 9, 12, 0.72);
+    border-bottom: 1px solid rgba(35, 40, 51, 0.7);
+  }
+  .nav-inner {
+    max-width: var(--max);
+    margin: 0 auto;
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    font-size: 16px;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    border-radius: 9px;
+    background: conic-gradient(from 210deg, #6ee7c8, #7aa2ff, #f0a868, #ff8b7a, #6ee7c8);
+    box-shadow: 0 0 18px rgba(110, 231, 200, 0.25);
+  }
+  .brand small {
+    color: var(--dim);
+    font-weight: 500;
+    font-size: 12px;
+    margin-left: 2px;
+  }
+  nav.links {
+    display: flex;
+    gap: 22px;
+    font-size: 13px;
+  }
+  nav.links a {
+    color: var(--mute);
+    text-decoration: none;
+    transition: color 0.2s;
+  }
+  nav.links a:hover { color: var(--text); }
+  .nav-cta {
+    font-size: 13px;
+    color: #06201a !important;
+    background: var(--accent);
+    padding: 8px 16px;
+    border-radius: 999px;
+    text-decoration: none;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* ---------- 首屏 ---------- */
+  .hero {
+    padding: 96px 0 72px;
+    position: relative;
+  }
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    border: 1px solid rgba(110, 231, 200, 0.28);
+    background: rgba(110, 231, 200, 0.06);
+    padding: 6px 12px;
+    border-radius: 999px;
+  }
+  h1 {
+    font-size: clamp(40px, 6.4vw, 72px);
+    line-height: 1.06;
+    letter-spacing: -0.03em;
+    margin: 26px 0 20px;
+    font-weight: 750;
+  }
+  h1 .grad {
+    background: linear-gradient(100deg, #6ee7c8 0%, #7aa2ff 42%, #f0a868 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .lede {
+    font-size: clamp(15px, 1.6vw, 18px);
+    color: var(--mute);
+    max-width: 680px;
+    margin: 0 0 34px;
+  }
+  .lede strong { color: var(--text); font-weight: 600; }
+
+  .hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 22px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+    border: 1px solid transparent;
+    transition: transform 0.18s ease, background 0.2s, border-color 0.2s;
+  }
+  .btn:hover { transform: translateY(-1px); }
+  .btn.primary {
+    background: var(--accent);
+    color: #06201a;
+    box-shadow: 0 8px 30px rgba(110, 231, 200, 0.18);
+  }
+  .btn.ghost {
+    border-color: var(--line);
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .btn.ghost:hover { border-color: #3a4250; }
+
+  .stat-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 1px;
+    margin-top: 64px;
+    background: var(--line);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .stat {
+    background: var(--panel);
+    padding: 20px 18px;
+  }
+  .stat b {
+    display: block;
+    font-size: 22px;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .stat span { font-size: 12.5px; color: var(--dim); }
+
+  /* ---------- 通用区块 ---------- */
+  section { padding: 84px 0; position: relative; }
+  section.tight { padding: 56px 0; }
+  .sec-head { max-width: 720px; margin-bottom: 44px; }
+  .sec-tag {
+    font-size: 12px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  h2 {
+    font-size: clamp(26px, 3.4vw, 40px);
+    letter-spacing: -0.025em;
+    margin: 12px 0 14px;
+    line-height: 1.16;
+  }
+  .sec-head p { color: var(--mute); margin: 0; font-size: 15.5px; }
+
+  /* ---------- 功能卡片 ---------- */
+  .grid { display: grid; gap: 16px; }
+  .g3 { grid-template-columns: repeat(3, 1fr); }
+  .g2 { grid-template-columns: repeat(2, 1fr); }
+
+  .card {
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 24px;
+    transition: border-color 0.22s, transform 0.22s;
+    position: relative;
+    overflow: hidden;
+  }
+  .card:hover { border-color: #333b49; transform: translateY(-2px); }
+  .card h3 {
+    font-size: 15.5px;
+    margin: 0 0 8px;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .card p { margin: 0; font-size: 13.6px; color: var(--mute); }
+  .card ul {
+    margin: 12px 0 0;
+    padding-left: 0;
+    list-style: none;
+    font-size: 13px;
+    color: var(--mute);
+  }
+  .card ul li {
+    padding-left: 16px;
+    position: relative;
+    margin-bottom: 5px;
+  }
+  .card ul li::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 8px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0.6;
+  }
+  .icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    font-size: 14px;
+    background: rgba(110, 231, 200, 0.1);
+    border: 1px solid rgba(110, 231, 200, 0.2);
+    color: var(--accent);
+    flex: 0 0 auto;
+  }
+  .card.amber .icon {
+    background: rgba(240, 168, 104, 0.1);
+    border-color: rgba(240, 168, 104, 0.22);
+    color: var(--accent-2);
+  }
+  .card.blue .icon {
+    background: rgba(122, 162, 255, 0.1);
+    border-color: rgba(122, 162, 255, 0.22);
+    color: var(--accent-3);
+  }
+
+  /* ---------- 色彩管线 ---------- */
+  .pipeline {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 10px;
+    margin-top: 34px;
+  }
+  .step {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px 14px;
+    position: relative;
+  }
+  .step::after {
+    content: "→";
+    position: absolute;
+    right: -11px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--dim);
+    font-size: 12px;
+    z-index: 2;
+  }
+  .step:last-child::after { display: none; }
+  .step b { display: block; font-size: 13px; margin-bottom: 4px; }
+  .step span { font-size: 11.5px; color: var(--dim); line-height: 1.5; display: block; }
+  .pipeline-note {
+    margin-top: 18px;
+    font-size: 13px;
+    color: var(--mute);
+    border-left: 2px solid var(--accent);
+    padding-left: 14px;
+  }
+
+  /* ---------- 优势 ---------- */
+  .adv-list { display: grid; gap: 14px; }
+  .adv {
+    display: grid;
+    grid-template-columns: 44px 1fr;
+    gap: 18px;
+    padding: 22px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+  .adv .num {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--accent);
+    border: 1px solid rgba(110, 231, 200, 0.25);
+    border-radius: 10px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    letter-spacing: 0.04em;
+  }
+  .adv h3 { margin: 0 0 6px; font-size: 15.5px; }
+  .adv p { margin: 0; color: var(--mute); font-size: 13.8px; }
+
+  /* ---------- 劣势 ---------- */
+  .limit-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 14px;
+  }
+  .limit {
+    background: rgba(255, 139, 122, 0.04);
+    border: 1px solid rgba(255, 139, 122, 0.16);
+    border-radius: 12px;
+    padding: 20px;
+  }
+  .limit h3 {
+    font-size: 14.5px;
+    margin: 0 0 8px;
+    color: #ffb3a7;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .limit h3::before {
+    content: "!";
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(255, 139, 122, 0.16);
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--danger);
+  }
+  .limit p { margin: 0; font-size: 13.2px; color: #b9a6a3; }
+  .limit code {
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
+    color: #e8c0b9;
+    background: rgba(255, 255, 255, 0.04);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  /* ---------- 对比表 ---------- */
+  .table-wrap {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: auto;
+    background: var(--panel);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13.6px; min-width: 660px; }
+  th, td {
+    text-align: left;
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  thead th {
+    font-size: 12.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    background: var(--bg-2);
+    font-weight: 600;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td.own { color: var(--text); background: rgba(110, 231, 200, 0.045); }
+  td.own strong { color: var(--accent); }
+  td { color: var(--mute); }
+
+  /* ---------- 场景 ---------- */
+  .scene {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 26px;
+    background:
+      radial-gradient(120% 120% at 100% 0%, rgba(122, 162, 255, 0.08), transparent 55%),
+      var(--panel);
+    transition: transform 0.22s, border-color 0.22s;
+  }
+  .scene:hover { transform: translateY(-2px); border-color: #333b49; }
+  .scene .tag {
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--accent-3);
+    font-weight: 600;
+  }
+  .scene h3 { font-size: 16px; margin: 8px 0 8px; }
+  .scene p { margin: 0; font-size: 13.5px; color: var(--mute); }
+
+  /* ---------- 适合 / 不适合 ---------- */
+  .fit {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .fit-col {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 26px;
+    background: var(--panel);
+  }
+  .fit-col h3 {
+    font-size: 14px;
+    margin: 0 0 14px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    letter-spacing: 0.02em;
+  }
+  .fit-col.yes h3 { color: var(--accent); }
+  .fit-col.no h3 { color: var(--dim); }
+  .fit-col ul { list-style: none; margin: 0; padding: 0; }
+  .fit-col li {
+    font-size: 13.6px;
+    color: var(--mute);
+    padding: 9px 0 9px 24px;
+    border-bottom: 1px dashed rgba(35, 40, 51, 0.9);
+    position: relative;
+  }
+  .fit-col li:last-child { border-bottom: none; }
+  .fit-col.yes li::before {
+    content: "✓";
+    position: absolute;
+    left: 0;
+    color: var(--accent);
+    font-size: 12px;
+  }
+  .fit-col.no li::before {
+    content: "—";
+    position: absolute;
+    left: 0;
+    color: var(--dim);
+  }
+
+  /* ---------- 路线图 ---------- */
+  .road {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    counter-reset: road;
+  }
+  .road-item {
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--accent);
+    border-radius: 0 12px 12px 0;
+    padding: 20px;
+    background: var(--panel);
+    position: relative;
+  }
+  .road-item.done { border-left-color: var(--accent-3); }
+  .road-item.next { border-left-color: var(--accent-2); }
+  .road-item .st {
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--dim);
+    display: block;
+    margin-bottom: 8px;
+  }
+  .road-item h3 { font-size: 14px; margin: 0 0 6px; }
+  .road-item p { margin: 0; font-size: 12.6px; color: var(--mute); }
+
+  /* ---------- 结尾 ---------- */
+  .final {
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    padding: 52px;
+    text-align: center;
+    background:
+      radial-gradient(90% 140% at 50% 0%, rgba(110, 231, 200, 0.1), transparent 60%),
+      var(--panel);
+    margin-bottom: 40px;
+  }
+  .final h2 { margin-top: 0; }
+  .final p { color: var(--mute); max-width: 560px; margin: 0 auto 28px; }
+
+  footer {
+    border-top: 1px solid var(--line);
+    padding: 34px 0 48px;
+    color: var(--dim);
+    font-size: 12.5px;
+  }
+  .foot-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px 40px;
+    justify-content: space-between;
+    align-items: flex-start;
+  }
+  .foot-grid b { color: var(--mute); display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; }
+  .foot-grid span { display: block; line-height: 1.8; }
+
+  /* ---------- 滚动入场 ---------- */
+  .reveal {
+    opacity: 0;
+    transform: translateY(16px);
+    transition: opacity 0.6s cubic-bezier(0.16, 1, 0.3, 1), transform 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .reveal.in { opacity: 1; transform: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .reveal { opacity: 1; transform: none; transition: none; }
+    html { scroll-behavior: auto; }
+  }
+
+  /* ---------- 响应式 ---------- */
+  @media (max-width: 940px) {
+    .g3 { grid-template-columns: repeat(2, 1fr); }
+    .pipeline { grid-template-columns: repeat(3, 1fr); }
+    .step::after { display: none; }
+    .road { grid-template-columns: repeat(2, 1fr); }
+    nav.links { display: none; }
+  }
+  @media (max-width: 680px) {
+    .hero { padding: 64px 0 48px; }
+    .stat-row { grid-template-columns: repeat(2, 1fr); }
+    .g3, .g2, .limit-grid, .fit, .pipeline, .road { grid-template-columns: 1fr; }
+    .final { padding: 34px 22px; }
+    section { padding: 60px 0; }
+    .adv { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"></div>
+
+<header class="nav">
+  <div class="nav-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      Chroma 剪辑 <small>Windows 桌面端</small>
+    </div>
+    <nav class="links">
+      <a href="#features">功能</a>
+      <a href="#pipeline">色彩管线</a>
+      <a href="#specs">导出规格</a>
+      <a href="#pros">优势</a>
+      <a href="#cons">局限</a>
+      <a href="#scenes">场景</a>
+      <a href="#fit">适合谁</a>
+    </nav>
+    <a class="nav-cta" href="#verdict">一页看懂</a>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <!-- 首屏 -->
+  <section class="hero">
+    <span class="kicker">Rust · egui · wgpu · OpenColorIO</span>
+    <h1>把色彩准确，<br /><span class="grad">做成剪辑器的第一性原理</span></h1>
+    <p class="lede">
+      Chroma 剪辑是一款 Windows 桌面视频剪辑应用。它不追求把所有功能塞进时间轴，而是专注一件事：
+      <strong>让预览里看到的颜色，就是导出后的颜色</strong>。多轨剪辑 + 达芬奇式调色面板，
+      从解码到编码共用同一条色彩管线，导出时按所选色彩空间做真实色域转换并写入元数据。
+    </p>
+    <div class="hero-actions">
+      <a class="btn primary" href="#verdict">看优势与局限 →</a>
+      <a class="btn ghost" href="#specs">查看导出规格</a>
+    </div>
+
+    <div class="stat-row">
+      <div class="stat"><b>4 + 2</b><span>视频轨 / 音频轨</span></div>
+      <div class="stat"><b>32F</b><span>线性工作精度（无 8 位带隙）</span></div>
+      <div class="stat"><b>10-bit</b><span>4:2:0 / 4:2:2 / 4:4:4 可选</span></div>
+      <div class="stat"><b>3 空间</b><span>Rec.709 / P3-D65 / Rec.2020</span></div>
+    </div>
+  </section>
+
+  <!-- 功能 -->
+  <section id="features">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Capabilities</span>
+      <h2>已经能做什么</h2>
+      <p>核心编辑与调色链路完整可用：导入、剪辑、调色、导出成片，全部在本地完成。</p>
+    </div>
+
+    <div class="grid g3">
+      <article class="card reveal">
+        <h3><span class="icon">◧</span>多轨时间轴</h3>
+        <p>4 条视频轨 + 2 条音频轨，拖动、裁切、分割、删除、换轨；吸附到素材帧，操作以帧为单位对齐。</p>
+      </article>
+
+      <article class="card reveal">
+        <h3><span class="icon">≈</span>片段时间操控</h3>
+        <p>变速（含音频同步变调补偿）、音量与静音、淡入淡出、画面缩放与偏移，满足常规叙事剪辑。</p>
+      </article>
+
+      <article class="card blue reveal">
+        <h3><span class="icon">◐</span>专业调色面板</h3>
+        <p>基础校正、HSL 八色带、参数曲线 + 点曲线、三向色轮与明亮度混合，术语与 Lightroom / 达芬奇同源。</p>
+      </article>
+
+      <article class="card blue reveal">
+        <h3><span class="icon">◎</span>局部蒙版</h3>
+        <p>可新建多个蒙版，每个蒙版带独立的生效时间区间与修正量，只对覆盖区域调色。</p>
+      </article>
+
+      <article class="card reveal">
+        <h3><span class="icon">▣</span>色彩管理</h3>
+        <p>内置 OpenColorIO：可选输入空间、显示器与视图变换，素材先解码到线性工作空间再调色。</p>
+      </article>
+
+      <article class="card amber reveal">
+        <h3><span class="icon">⇥</span>三种编码器</h3>
+        <p>H.264 / H.265（HEVC）/ ProRes 422 HQ。MP4、MKV、MOV 封装任选；硬件编码（NVENC / QSV / AMF）自动探测并可回退 CPU。</p>
+      </article>
+
+      <article class="card amber reveal">
+        <h3><span class="icon">◈</span>可控的输出规格</h3>
+        <p>4:2:0 8 位到 4:4:4 10 位四档色度与位深；色彩空间可选 Rec.709 / P3-D65 / Rec.2020，亮度范围可选限制或全范围。</p>
+      </article>
+
+      <article class="card reveal">
+        <h3><span class="icon">↺</span>工程与预设</h3>
+        <p>工程保存与撤销 / 重做；内部预设可存取，并支持 Lightroom <code>.xmp</code> 预设的导入与导出。</p>
+      </article>
+
+      <article class="card blue reveal">
+        <h3><span class="icon">▤</span>GPU 预览</h3>
+        <p>wgpu 着色器快路径，GPU 不可用时回退 CPU；播放时自适应降分辨率，暂停取帧与导出仍走完整质量。</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- 色彩管线 -->
+  <section id="pipeline" class="tight">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Color Pipeline</span>
+      <h2>一条管线，两端一致</h2>
+      <p>预览和导出不是两套代码。色彩在管线里只被解释一次，因此不存在「预览好看、导出发灰」的经典问题。</p>
+    </div>
+
+    <div class="pipeline reveal">
+      <div class="step"><b>① 解码</b><span>FFmpeg 流式解码，按素材的色彩标签解释</span></div>
+      <div class="step"><b>② 输入变换</b><span>OpenColorIO 输入空间 → 线性工作空间</span></div>
+      <div class="step"><b>③ 线性合成</b><span>Rgba32Float 中间纹理，无 8 位带隙</span></div>
+      <div class="step"><b>④ 调色</b><span>基础 / HSL / 曲线 / 色轮 / LUT / 蒙版</span></div>
+      <div class="step"><b>⑤ 视图变换</b><span>显示器与视图只影响预览观感</span></div>
+      <div class="step"><b>⑥ 编码输出</b><span>色域转换 + 元数据：primaries / transfer / matrix / range</span></div>
+    </div>
+    <p class="pipeline-note reveal">
+      导出端显式指定 <code>colorspace</code>、<code>color_primaries</code>、<code>color_trc</code>、<code>color_range</code>
+      四项标记，并按目标空间做真实的原色与传递函数转换（不是只改标签）。
+      Rec.709 + 限制范围走已验证的 <code>scale</code> 路径，其余空间走 <code>colorspace</code> 滤镜；
+      10 位输出时送入编码器的是 16 位 RGB，调色结果不会被提前压回 8 位。
+    </p>
+  </section>
+
+  <!-- 导出规格 -->
+  <section id="specs" class="tight">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Export Specs</span>
+      <h2>导出规格一览</h2>
+      <p>每一项都在导出面板里可选，且会真实写入文件；不是只在界面上显示。</p>
+    </div>
+
+    <div class="table-wrap reveal">
+      <table>
+        <thead>
+          <tr>
+            <th>项目</th>
+            <th>可选值</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>编码器</td>
+            <td class="own">H.264 · H.265 / HEVC · ProRes 422 HQ</td>
+            <td>ProRes 走 <code>prores_ks</code> + profile 3，固定 10 位 4:2:2，适合送后期</td>
+          </tr>
+          <tr>
+            <td>像素格式</td>
+            <td class="own">4:2:0 8 位 · 4:2:0 10 位 · 4:2:2 10 位 · 4:4:4 10 位</td>
+            <td>H.264 限 4:2:0 8 位；ProRes 固定 4:2:2 10 位；无损固定 4:4:4</td>
+          </tr>
+          <tr>
+            <td>色彩空间</td>
+            <td class="own">Rec.709 · P3-D65 · Rec.2020</td>
+            <td>写入 bt709 / smpte432 / bt2020 原色与对应传递函数、矩阵</td>
+          </tr>
+          <tr>
+            <td>亮度范围</td>
+            <td class="own">限制（16–235）· 全范围（0–255）</td>
+            <td>限制范围兼容性最好；全范围适合继续后期处理</td>
+          </tr>
+          <tr>
+            <td>封装</td>
+            <td class="own">MP4 · MKV · MOV</td>
+            <td>ProRes 固定 MOV；MP4 自动写 <code>hvc1</code> 标签与 faststart</td>
+          </tr>
+          <tr>
+            <td>音频</td>
+            <td class="own">AAC 320k · ALAC · FLAC · 静音</td>
+            <td>MP4 无损用 ALAC，MKV 无损用 FLAC</td>
+          </tr>
+          <tr>
+            <td>硬件加速</td>
+            <td class="own">NVENC · QSV · AMF（自动探测）</td>
+            <td>仅 4:2:0 8 位 + Rec.709 限制范围；其余组合自动回退 CPU</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 优势 -->
+  <section id="pros">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Strengths</span>
+      <h2>它真正的优势</h2>
+      <p>这些不是参数堆料，而是决定「成片颜色对不对」的工程选择。</p>
+    </div>
+
+    <div class="adv-list">
+      <div class="adv reveal">
+        <div class="num">01</div>
+        <div>
+          <h3>色彩准确优先，而不是滤镜优先</h3>
+          <p>很多消费级剪辑器的调色是「在 8 位 sRGB 上叠效果」，高光一压就断层。Chroma 把合成放在线性光空间、中间纹理用 32 位浮点，压暗部、拉高光、做大幅色偏时不会先丢精度。</p>
+        </div>
+      </div>
+
+      <div class="adv reveal">
+        <div class="num">02</div>
+        <div>
+          <h3>预览 = 导出</h3>
+          <p>预览与导出共享同一套调色与几何语义。导出时按所选色彩空间做真实的原色与传递函数转换，并把 primaries / transfer / matrix / range 四项标记写进文件，播放器不会按错误的标准解释颜色。</p>
+        </div>
+      </div>
+
+      <div class="adv reveal">
+        <div class="num">03</div>
+        <div>
+          <h3>专业调色语言，但只有一列面板</h3>
+          <p>HSL、曲线、三向色轮、细节、蒙版这些在达芬奇里要跨多个页面完成的操作，在这里收在一个右侧面板，配合页面切换动画保持上下文。上手成本接近剪映，能力上限接近调色软件。</p>
+        </div>
+      </div>
+
+      <div class="adv reveal">
+        <div class="num">04</div>
+        <div>
+          <h3>和 Lightroom 生态互通</h3>
+          <p>支持 <code>.cube</code> LUT，也支持 Lightroom <code>.xmp</code> 预设的导入导出。摄影师可以把照片调色里积累的预设直接带到视频上，而不是从零重建一套 look。</p>
+        </div>
+      </div>
+
+      <div class="adv reveal">
+        <div class="num">05</div>
+        <div>
+          <h3>原生、轻量、本地</h3>
+          <p>Rust 编写，无 Electron 外壳；GPU 预览 + 硬件编码，导出多线程并行调色。素材与工程只落在本机 <code>%APPDATA%\\Chroma</code>，不上传云端，适合不方便外发的素材。</p>
+        </div>
+      </div>
+
+      <div class="adv reveal">
+        <div class="num">06</div>
+        <div>
+          <h3>输出规格不设「会员墙」</h3>
+          <p>4:4:4 10 位、无损、ProRes 422 HQ、Rec.2020 / P3-D65 色彩空间都是本地能力，不依赖账号、水印或云端转码队列。导出参数可按画质档位（CRF）与码率上限组合，体积可预估。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 劣势 -->
+  <section id="cons">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Limitations</span>
+      <h2>必须承认的局限</h2>
+      <p>如果上面是它的长板，这一节就是它的短板。判断要不要用它，主要看这些能否接受。</p>
+    </div>
+
+    <div class="limit-grid">
+      <div class="limit reveal">
+        <h3>缺关键帧与动画</h3>
+        <p>目前没有参数关键帧、入场/出场动画、转场。需要「颜色随时间变化」「淡入淡出转场」的片子，还得靠别的工具补。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>没有文字、字幕、贴纸</h3>
+        <p>时间轴只处理视频与音频。标题、字幕、花字、贴纸、画中画混合模式都未实现，无法独立完成一条带字幕的成片。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>没有音频波形与录音</h3>
+        <p>音频轨可以调音量、淡入淡出与变速，但没有波形显示，卡点剪辑要靠听；也不支持旁白录制。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>轨道数量写死</h3>
+        <p>固定 4 条视频轨 + 2 条音频轨（<code>MAX_TRACKS</code> / <code>AUDIO_TRACKS</code>），不能动态增删。复杂多轨工程需要提前规划轨道分配。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>没有示波器与伪色</h3>
+        <p>有直方图，但缺少波形图、矢量示波器、伪色这些真正用来判断曝光与色偏的工具——这是「专业调色」还差的一步。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>输出停在 SDR 10 位</h3>
+        <p>色彩空间只覆盖 SDR 显示参考（Rec.2020 使用 10 位 OETF），没有 HDR 的 PQ / HLG；也没有 ProRes 4444、12 位或 DNxHR 这类更高端的中间格式。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>蒙版是工程级，不是片段级</h3>
+        <p>蒙版挂在工程参数上（<code>Project.params.local</code>），按时间区间生效，而不是跟随某个片段。片段一挪，蒙版要对齐时间就要重设。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>导出管线仍是分段拼接</h3>
+        <p>导出采用「分段编码 + concat + 独立音轨混音」，不支持转场、多层合成与文字叠加。多层区段虽有单独路径，但仍是拼接思路，不是统一的逐帧合成器。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>工程与性能的技术债</h3>
+        <p>撤销是整工程快照（大工程会顿）、播放为单路连续解码、缺少代理媒体与草稿管理。长片与高码率素材的流畅度不如成熟商业软件。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>依赖外部 FFmpeg</h3>
+        <p>不随包分发 FFmpeg，需要把 <code>ffmpeg.exe</code> / <code>ffprobe.exe</code> 放进 <code>tools/</code> 或指定环境变量；构建需包含 <code>libx264</code>、<code>libx265</code>、<code>prores_ks</code>。</p>
+      </div>
+
+      <div class="limit reveal">
+        <h3>平台与兼容性</h3>
+        <p>以 Windows 桌面为主，Android 端目前只共享调色参数做单图渲染，不参与时间轴合成。H.265 需要系统安装「HEVC 视频扩展」才能预览，4:4:4 成片多数自带播放器不支持。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 对比 -->
+  <section class="tight" id="verdict">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Positioning</span>
+      <h2>它在市场里的位置</h2>
+      <p>不和剪映比模板数量，也不和达芬奇比工业流程。Chroma 的差异化是「简单操作 + 可信颜色 + 本地轻量」。</p>
+    </div>
+
+    <div class="table-wrap reveal">
+      <table>
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>Chroma 剪辑</th>
+            <th>剪映 / 消费级剪辑</th>
+            <th>达芬奇 / 工业级调色</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>核心取向</td>
+            <td class="own"><strong>色彩准确 + 操作简单</strong></td>
+            <td>功能全、模板多、上手快</td>
+            <td>全流程专业，节点式调色</td>
+          </tr>
+          <tr>
+            <td>调色深度</td>
+            <td class="own">HSL / 曲线 / 三向色轮 / 蒙版 / LUT，单面板完成</td>
+            <td>滤镜与滑块为主，精细控制有限</td>
+            <td>节点树、色彩管理、跟踪、限定器齐全</td>
+          </tr>
+          <tr>
+            <td>交付规格</td>
+            <td class="own">H.264 / H.265 / ProRes 422 HQ，10 位 4:2:2 / 4:4:4，三色彩空间</td>
+            <td>以 H.264 / H.265 为主，高位深与 ProRes 受限</td>
+            <td>专业中间格式齐全，含 HDR 与 12 位</td>
+          </tr>
+          <tr>
+            <td>预览与导出一致性</td>
+            <td class="own"><strong>同一套色彩管线，显式写入色彩元数据</strong></td>
+            <td>通常可用，但滤镜链路封闭</td>
+            <td>强，但配置复杂、易设错</td>
+          </tr>
+          <tr>
+            <td>文案 / 字幕 / 转场</td>
+            <td class="own">缺失</td>
+            <td>极强，模板化</td>
+            <td>完整但制作成本高</td>
+          </tr>
+          <tr>
+            <td>硬件与体积</td>
+            <td class="own">原生 Rust，安装包轻，本地处理</td>
+            <td>较重，部分能力依赖云端与账号</td>
+            <td>很重，对显卡与内存要求高</td>
+          </tr>
+          <tr>
+            <td>适用人群</td>
+            <td class="own">重色彩、轻包装的个人与小团队</td>
+            <td>需要快速出片的大众创作者</td>
+            <td>影视、广告、调色师</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 场景 -->
+  <section id="scenes">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Use Cases</span>
+      <h2>典型应用场景</h2>
+      <p>这些场景的共同点：画面颜色比包装特效更重要，且素材不方便离开本机。</p>
+    </div>
+
+    <div class="grid g3">
+      <div class="scene reveal">
+        <span class="tag">Creator</span>
+        <h3>个人创作者的「调色工序」</h3>
+        <p>手机或相机拍完，先在这里完成剪辑与统一 LUT 风格，再导出交给其他工具加字幕与包装。色彩在这一步定型。</p>
+      </div>
+
+      <div class="scene reveal">
+        <span class="tag">Photography</span>
+        <h3>摄影师的视频化延伸</h3>
+        <p>把 Lightroom 里成熟的 <code>.xmp</code> 预设直接导入，保持照片与视频同一套色彩语言，不用重新摸索参数。</p>
+      </div>
+
+      <div class="scene reveal">
+        <span class="tag">Commercial</span>
+        <h3>短片、广告、婚礼成片</h3>
+        <p>对肤色、天空、暗部层次敏感的素材，用 10 位 H.265、4:4:4 或 ProRes 422 HQ 交付，减少渐变天空的色带与彩色边缘的渗色。</p>
+      </div>
+
+      <div class="scene reveal">
+        <span class="tag">Education</span>
+        <h3>课程与口播素材</h3>
+        <p>多机位素材统一曝光与白平衡、按时间区间做局部提亮，再批量导出。流程短，不依赖网络。</p>
+      </div>
+
+      <div class="scene reveal">
+        <span class="tag">Privacy</span>
+        <h3>不便外发的内部素材</h3>
+        <p>企业培训、家庭影像、未公开项目：解码、调色、编码全在本机完成，素材不进入任何云端转码队列。</p>
+      </div>
+
+      <div class="scene reveal">
+        <span class="tag">Learning</span>
+        <h3>调色学习与色彩验证</h3>
+        <p>单面板、术语与 Lightroom / 达芬奇一致，适合理解 HSL 与色轮的作用；也适合作为色彩管线一致性的对照工具。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 适合谁 -->
+  <section id="fit" class="tight">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Fit</span>
+      <h2>该不该用它</h2>
+      <p>一句话：如果你的痛点主要在颜色，选它；如果在包装与效率，先别选。</p>
+    </div>
+
+    <div class="fit">
+      <div class="fit-col yes reveal">
+        <h3>适合你，如果</h3>
+        <ul>
+          <li>你最在意成片的肤色、天空、暗部是否准确，而不是模板数量</li>
+          <li>你愿意为了色彩精度接受「字幕要另找工具」</li>
+          <li>你已经有 Lightroom 或 LUT 的调色资产，想复用到视频</li>
+          <li>素材敏感或网络受限，需要纯本地处理</li>
+          <li>你想用一套简单的面板理解专业调色，而不是啃节点系统</li>
+        </ul>
+      </div>
+      <div class="fit-col no reveal">
+        <h3>暂时不适合，如果</h3>
+        <ul>
+          <li>你需要字幕、花字、贴纸、转场和模板化快剪</li>
+          <li>你需要关键帧动画、画中画混合、多机位同步</li>
+          <li>你需要波形 / 矢量示波器做严格的广播级校准</li>
+          <li>你以 macOS 或移动端为主要工作平台</li>
+          <li>你不想自己准备 FFmpeg 与系统解码组件</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 路线图 -->
+  <section class="tight">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Roadmap</span>
+      <h2>正在补齐的方向</h2>
+      <p>路线围绕同一个目标：让「色彩与画质」这条长板继续拉长，同时补上成片交付必需的功能。</p>
+    </div>
+
+    <div class="road">
+      <div class="road-item done reveal">
+        <span class="st">已具备</span>
+        <h3>色彩管线与调色面板</h3>
+        <p>线性合成、OCIO 输入变换、HSL / 曲线 / 色轮 / 蒙版 / LUT。</p>
+      </div>
+      <div class="road-item done reveal">
+        <span class="st">已完成</span>
+        <h3>导出规格与色彩标签</h3>
+        <p>10 位 4:2:2 / 4:4:4、ProRes 422 HQ，以及 Rec.709 / P3-D65 / Rec.2020 与限制/全范围可选。</p>
+      </div>
+      <div class="road-item done reveal">
+        <span class="st">已具备</span>
+        <h3>GPU 锐化与降噪</h3>
+        <p>细节处理（锐化、明亮度/色彩降噪、纹理、清晰度）进入 GPU 链路，播放预览与成片更接近。</p>
+      </div>
+      <div class="road-item next reveal">
+        <span class="st">下一步</span>
+        <h3>示波器与多级调色</h3>
+        <p>波形图、矢量示波器、伪色，以及分级节点式的多级调色结构。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 结尾 -->
+  <section class="tight">
+    <div class="final reveal">
+      <h2>不是功能最多的剪辑器，<br />而是颜色最可信的那个</h2>
+      <p>如果你认同「先调对，再剪好」，Chroma 的取舍就是为你做的。它现在还不完整，但色彩管线与导出规格已经是认真的。</p>
+      <a class="btn primary" href="#specs">查看导出规格</a>
+    </div>
+  </section>
+
+  <footer>
+    <div class="foot-grid">
+      <div>
+        <b>Chroma 剪辑</b>
+        <span>Windows 桌面视频剪辑 · 多轨时间轴 + 专业调色</span>
+        <span>Rust / egui / wgpu / OpenColorIO / FFmpeg</span>
+      </div>
+      <div>
+        <b>运行要求</b>
+        <span>Windows · 支持 wgpu 的显卡（可回退 CPU）</span>
+        <span>自备 FFmpeg（含 libx264 / libx265 / prores_ks）</span>
+      </div>
+      <div>
+        <b>数据位置</b>
+        <span>素材与工程：<code>%APPDATA%\Chroma\projects\</code></span>
+        <span>全部本地处理，不上传云端</span>
+      </div>
+    </div>
+  </footer>
+
+</main>
+
+<script>
+  (function () {
+    var items = document.querySelectorAll('.reveal');
+    if (!('IntersectionObserver' in window)) {
+      items.forEach(function (el) { el.classList.add('in'); });
+      return;
+    }
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in');
+          io.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
+    items.forEach(function (el) { io.observe(el); });
+  })();
+</script>
+</body>
+</html>

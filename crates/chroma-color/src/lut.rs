@@ -208,28 +208,33 @@ impl Lut {
 }
 
 /// 把 LUT 套到图像上；`strength` 为 0–100。
+///
+/// 按行并行：4K 一帧 33³ 查表串行要 0.5s，是导出里最贵的一步。
 pub fn apply(img: &mut Image, lut: &Lut, strength: f32) {
     let k = (strength / 100.0).clamp(0.0, 1.0);
     if k <= 0.0 {
         return;
     }
-    for px in img.data.iter_mut() {
-        let enc = [
-            linear_to_srgb(px[0]),
-            linear_to_srgb(px[1]),
-            linear_to_srgb(px[2]),
-        ];
-        let lut_rgb = lut.sample(enc);
-        let mut mixed = [0.0f32; 3];
-        for c in 0..3 {
-            mixed[c] = enc[c] + (lut_rgb[c] - enc[c]) * k;
+    let w = img.width.max(1);
+    crate::pipeline::par_rows(&mut img.data, w, |_, row| {
+        for px in row.iter_mut() {
+            let enc = [
+                linear_to_srgb(px[0]),
+                linear_to_srgb(px[1]),
+                linear_to_srgb(px[2]),
+            ];
+            let lut_rgb = lut.sample(enc);
+            let mut mixed = [0.0f32; 3];
+            for c in 0..3 {
+                mixed[c] = enc[c] + (lut_rgb[c] - enc[c]) * k;
+            }
+            *px = [
+                srgb_to_linear(mixed[0]),
+                srgb_to_linear(mixed[1]),
+                srgb_to_linear(mixed[2]),
+            ];
         }
-        *px = [
-            srgb_to_linear(mixed[0]),
-            srgb_to_linear(mixed[1]),
-            srgb_to_linear(mixed[2]),
-        ];
-    }
+    });
 }
 
 #[cfg(test)]

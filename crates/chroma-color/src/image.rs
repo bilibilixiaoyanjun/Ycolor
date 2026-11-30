@@ -119,19 +119,25 @@ impl Image {
         img
     }
 
-    /// 编码回 8bit 交错 RGB。
+    /// 编码回 8bit 交错 RGB（按行并行：4K 一帧串行要 100ms 左右）。
     pub fn to_rgb8(&self, out: &mut Vec<u8>, tf: Transfer) {
+        let w = self.width.max(1);
+        let n = self.data.len();
         out.clear();
-        out.reserve(self.data.len() * 3);
+        out.resize(n * 3, 0);
         let lut = match tf {
             Transfer::Srgb => srgb_encode_lut(),
             Transfer::Rec709 => rec709_encode_lut(),
         };
-        for px in &self.data {
-            for c in px {
-                out.push((encode8(lut, *c) * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+        crate::pipeline::par_rows(out, w * 3, |y, row| {
+            let src = &self.data[y * w..(y + 1) * w];
+            for (i, px) in src.iter().enumerate() {
+                let o = i * 3;
+                row[o] = (encode8(lut, px[0]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[o + 1] = (encode8(lut, px[1]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[o + 2] = (encode8(lut, px[2]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
-        }
+        });
     }
 
     /// 编码回 16bit 交错 RGB（无损导出用，避免 8bit 量化损失）。

@@ -133,29 +133,38 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
     let video = streams
         .iter()
-        .find(|s| s["codec_type"].as_str() == Some("video"))
-        .ok_or_else(|| "该文件没有视频流".to_string())?;
-
-    let width = video["width"].as_u64().unwrap_or(0) as u32;
-    let height = video["height"].as_u64().unwrap_or(0) as u32;
-    if width == 0 || height == 0 {
-        return Err("无法读取视频分辨率".to_string());
+        .find(|s| s["codec_type"].as_str() == Some("video"));
+    let audio = streams
+        .iter()
+        .find(|s| s["codec_type"].as_str() == Some("audio"));
+    if video.is_none() && audio.is_none() {
+        return Err("该文件没有音视频流".to_string());
     }
 
-    let fps = parse_rate(video["avg_frame_rate"].as_str().unwrap_or(""))
-        .or_else(|| parse_rate(video["r_frame_rate"].as_str().unwrap_or("")))
+    // 纯音频素材没有视频流：宽高记 0，导入后只落在音频轨上。
+    let width = video
+        .and_then(|v| v["width"].as_u64())
+        .unwrap_or(0) as u32;
+    let height = video
+        .and_then(|v| v["height"].as_u64())
+        .unwrap_or(0) as u32;
+
+    let fps = video
+        .and_then(|v| {
+            parse_rate(v["avg_frame_rate"].as_str().unwrap_or(""))
+                .or_else(|| parse_rate(v["r_frame_rate"].as_str().unwrap_or("")))
+        })
         .unwrap_or(30.0)
         .clamp(1.0, 240.0);
 
-    let duration = video["duration"]
-        .as_str()
+    let duration = video
+        .and_then(|v| v["duration"].as_str())
         .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| audio.and_then(|a| a["duration"].as_str()).and_then(|s| s.parse::<f64>().ok()))
         .or_else(|| json["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok()))
         .unwrap_or(0.0);
 
-    let has_audio = streams
-        .iter()
-        .any(|s| s["codec_type"].as_str() == Some("audio"));
+    let has_audio = audio.is_some();
 
     Ok(MediaInfo {
         duration,
@@ -191,6 +200,26 @@ pub fn preview_size(width: u32, height: u32, longest: u32) -> (u32, u32) {
         (width, height)
     };
     (w.max(2) & !1, h.max(2) & !1)
+}
+
+/// 拼一条「缩放到目标尺寸并转 RGB24」的 FFmpeg 滤镜链。
+///
+/// 一律按等比缩放 + 补边（`force_original_aspect_ratio=decrease` + `pad`），
+/// 这样竖拍素材的旋转元数据、非标准宽高比都不会被拉伸变形。
+/// `high_quality` 为假（播放路径）时按缩放比例选滤波器：轻微缩放用双线性，
+/// 大幅缩小（4K → 1080p）用双三次，避免双线性跳采样带来的摩尔纹和软糊。
+fn scale_chain(source: (u32, u32), target: (u32, u32), high_quality: bool) -> String {
+    let (w, h) = (target.0.max(2), target.1.max(2));
+    if high_quality {
+        return format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=+accurate_rnd+full_chroma_int,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24"
+        );
+    }
+    let factor = (source.0 as f64 / w as f64).max(source.1 as f64 / h as f64);
+    let flags = if factor >= 1.5 { "bicubic" } else { "bilinear" };
+    format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={flags},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24"
+    )
 }
 
 /// 解码指定时间点的单帧（用于拖动播放头、导出封面等）。
@@ -245,6 +274,7 @@ pub fn decode_clip(
     in_s: f64,
     out_s: f64,
     size: (u32, u32),
+    source: (u32, u32),
     fps: f64,
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32),
@@ -271,9 +301,7 @@ pub fn decode_clip(
             "-t",
             &format!("{dur:.3}"),
             "-vf",
-            &format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=+accurate_rnd+full_chroma_int,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24"
-            ),
+            &scale_chain(source, (w, h), true),
             "-r",
             &format!("{fps}"),
             "-f",
@@ -326,9 +354,7 @@ pub fn decode_clip(
 /// 播放用的流式解码器：按输出帧率顺序吐出 RGB 帧，内存里只留管道缓冲，
 /// 不像 [`decode_clip`] 那样把整段都攒在内存里。
 ///
-/// `hwaccel` 打开时用 D3D11 硬解（ffmpeg 会自动把显存帧下载给 scale 用）。
-/// 若该机器/该素材不支持硬解，解码会一帧都出不来就退出，调用方应以
-/// `hwaccel=false` 再开一次。
+/// 统一走软解：实测 d3d11va 硬解要多一次显存回读，4K 预览反而明显慢于软解。
 pub struct StreamDecoder {
     child: std::process::Child,
     stdout: std::process::ChildStdout,
@@ -341,27 +367,37 @@ impl StreamDecoder {
         in_s: f64,
         out_s: f64,
         size: (u32, u32),
+        source: (u32, u32),
         fps: f64,
-        hwaccel: bool,
+        speed: f64,
     ) -> Result<Self, String> {
         let (w, h) = (size.0.max(2), size.1.max(2));
         let dur = (out_s - in_s).max(0.01);
+        let speed = speed.clamp(0.05, 8.0);
+        // `-t` 限的是滤镜后的输出时长：setpts 会把慢放素材拉长 1/speed 倍，
+        // 仍按源时长截断就会只播到 dur×speed 那么长，之后整条流提前结束、
+        // 播放器反复重开 ffmpeg，慢放/升格看起来就是一顿一顿。
+        let out_dur = dur / speed;
         let mut cmd = command(&tool_path("ffmpeg"));
         cmd.args(["-v", "error"]);
-        if hwaccel {
-            cmd.args(["-hwaccel", "d3d11va"]);
-        }
         cmd.args(["-ss", &format!("{in_s:.3}")])
             .arg("-i")
             .arg(path)
-            .args(["-t", &format!("{dur:.3}")])
+            .args(["-t", &format!("{out_dur:.3}")])
             .args([
                 "-vf",
-                // 播放路径只用双线性缩放：本机 1080p60 素材实测 `+accurate_rnd+
-                // full_chroma_int` 会把吞吐从 118fps 压到 89fps，而播放流必须稳定
-                // 跑满源帧率；缓存解码和导出仍走高质量缩放。
+                // 播放路径按缩放比例选滤波：轻微缩放用双线性（1080p→720p
+                // 实测吞吐 118fps→89fps 的差异来自高质量缩放，双线性足够），
+                // 大幅缩小用双三次；始终等比缩放 + 补边，避免拉伸。
+                // 速度不是 1 时用 setpts 重排时间戳，输出仍按固定帧率吐帧。
                 &format!(
-                    "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24"
+                    "{}{}",
+                    scale_chain(source, (w, h), false),
+                    if (speed - 1.0).abs() > 1e-3 {
+                        format!(",setpts=PTS/{speed:.6}")
+                    } else {
+                        String::new()
+                    }
                 ),
             ])
             .args(["-r", &format!("{fps:.6}")])
@@ -401,8 +437,11 @@ impl Drop for StreamDecoder {
 
 /// 视频编码器。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Codec {    H264,
+pub enum Codec {
+    H264,
     H265,
+    /// Apple ProRes 422 HQ（10 位 4:2:2，后期交换格式，体积大但几乎无损于 10 位中间片）。
+    ProRes,
 }
 
 impl Codec {
@@ -410,6 +449,7 @@ impl Codec {
         match self {
             Codec::H264 => "libx264",
             Codec::H265 => "libx265",
+            Codec::ProRes => "prores_ks",
         }
     }
 
@@ -417,6 +457,133 @@ impl Codec {
         match self {
             Codec::H264 => "H.264",
             Codec::H265 => "H.265 / HEVC",
+            Codec::ProRes => "ProRes 422 HQ",
+        }
+    }
+
+    pub fn is_prores(self) -> bool {
+        self == Codec::ProRes
+    }
+}
+
+/// 编码像素格式：色度采样 + 位深。
+///
+/// 4:2:0 8 位兼容性最好；4:2:0 10 位明显减少色带；
+/// 4:2:2 / 4:4:4 10 位保留更多彩色细节，适合继续后期调色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Yuv420p,
+    Yuv420p10,
+    Yuv422p10,
+    Yuv444p10,
+}
+
+impl PixelFormat {
+    /// ffmpeg 的像素格式名。
+    pub fn name(self) -> &'static str {
+        match self {
+            PixelFormat::Yuv420p => "yuv420p",
+            PixelFormat::Yuv420p10 => "yuv420p10le",
+            PixelFormat::Yuv422p10 => "yuv422p10le",
+            PixelFormat::Yuv444p10 => "yuv444p10le",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PixelFormat::Yuv420p => "4:2:0 8 位",
+            PixelFormat::Yuv420p10 => "4:2:0 10 位",
+            PixelFormat::Yuv422p10 => "4:2:2 10 位",
+            PixelFormat::Yuv444p10 => "4:4:4 10 位",
+        }
+    }
+
+    pub fn depth10(self) -> bool {
+        self != PixelFormat::Yuv420p
+    }
+
+    pub fn chroma444(self) -> bool {
+        self == PixelFormat::Yuv444p10
+    }
+
+    /// 该编码器是否支持这个像素格式（H.264 只走 8 位 4:2:0，ProRes 固定 4:2:2 10 位）。
+    pub fn supported_by(self, codec: Codec) -> bool {
+        match codec {
+            Codec::H264 => self == PixelFormat::Yuv420p,
+            Codec::H265 => true,
+            Codec::ProRes => self == PixelFormat::Yuv422p10,
+        }
+    }
+}
+
+/// 导出色彩空间：决定写入文件的 primaries / transfer / matrix 标记。
+///
+/// 不只写标记：导出前会在 sRGB 参考基础上做真实的色域转换（P3/Rec.2020），
+/// 否则播放器按标记解释时颜色会被拉偏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSpace {
+    Rec709,
+    DisplayP3,
+    Rec2020,
+}
+
+impl ColorSpace {
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorSpace::Rec709 => "Rec.709",
+            ColorSpace::DisplayP3 => "P3-D65",
+            ColorSpace::Rec2020 => "Rec.2020",
+        }
+    }
+
+    /// ffmpeg `-color_primaries`
+    pub fn primaries(self) -> &'static str {
+        match self {
+            ColorSpace::Rec709 => "bt709",
+            ColorSpace::DisplayP3 => "smpte432",
+            ColorSpace::Rec2020 => "bt2020",
+        }
+    }
+
+    /// ffmpeg `-color_trc`（显示参考 SDR：P3 沿用 bt709 曲线，Rec.2020 用 10 位 OETF）。
+    pub fn transfer(self) -> &'static str {
+        match self {
+            ColorSpace::Rec709 => "bt709",
+            ColorSpace::DisplayP3 => "bt709",
+            ColorSpace::Rec2020 => "bt2020-10",
+        }
+    }
+
+    /// ffmpeg `-colorspace`（YCbCr 矩阵系数）。
+    pub fn matrix(self) -> &'static str {
+        match self {
+            ColorSpace::Rec709 => "bt709",
+            ColorSpace::DisplayP3 => "bt709",
+            ColorSpace::Rec2020 => "bt2020nc",
+        }
+    }
+}
+
+/// 导出亮度范围：limited（tv，16–235）或 full（pc，0–255）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorRange {
+    Limited,
+    Full,
+}
+
+impl ColorRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorRange::Limited => "限制范围",
+            ColorRange::Full => "全范围",
+        }
+    }
+
+    /// ffmpeg 的取值范围名。
+    pub fn ffmpeg(self) -> &'static str {
+        match self {
+            ColorRange::Limited => "tv",
+            ColorRange::Full => "pc",
         }
     }
 }
@@ -426,6 +593,8 @@ impl Codec {
 pub enum Container {
     Mp4,
     Mkv,
+    /// QuickTime MOV：ProRes 的标准封装。
+    Mov,
 }
 
 impl Container {
@@ -433,7 +602,13 @@ impl Container {
         match self {
             Container::Mp4 => "mp4",
             Container::Mkv => "mkv",
+            Container::Mov => "mov",
         }
+    }
+
+    /// 该封装是否用 QuickTime 系（moov 前置 / hvc1 标签）。
+    pub fn is_quicktime(self) -> bool {
+        matches!(self, Container::Mp4 | Container::Mov)
     }
 }
 
@@ -483,10 +658,11 @@ pub struct ExportSettings {
     pub crf: u32,
     /// 无损：CRF 0 + 4:4:4，画面逐像素无损（体积很大）。
     pub lossless: bool,
-    /// 4:4:4 色度采样，避免 4:2:0 的彩色细节损失。
-    pub chroma444: bool,
-    /// H.265 10 位输出（yuv420p10le）：渐变/暗部的色带明显更少，但只能用 CPU 编码。
-    pub depth10: bool,
+    /// 编码像素格式（色度采样 + 位深）。
+    pub pixel_format: PixelFormat,
+    /// 输出色彩空间与范围标记（会做真实色域转换）。
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
     pub codec: Codec,
     pub speed: Speed,
     pub container: Container,
@@ -519,8 +695,9 @@ impl Default for ExportSettings {
             fps: 30.0,
             crf: 20,
             lossless: false,
-            chroma444: false,
-            depth10: false,
+            pixel_format: PixelFormat::Yuv420p,
+            color_space: ColorSpace::Rec709,
+            color_range: ColorRange::Limited,
             codec: Codec::H264,
             speed: Speed::Fast,
             container: Container::Mp4,
@@ -540,7 +717,18 @@ impl ExportSettings {
         let cap = self.bitrate_cap();
         let pix = self.pix_fmt(hw);
         let mut a: Vec<String> = Vec::new();
-        match hw {
+        if self.codec == Codec::ProRes {
+            // ProRes 422 HQ = profile 3：固定 10 位 4:2:2，码率由编码器按画幅自动分配，
+            // 不走 CRF / VBV，也没有 `-preset` 参数。
+            a.extend([
+                "-c:v".into(),
+                "prores_ks".into(),
+                "-profile:v".into(),
+                "3".into(),
+            ]);
+        }
+        if self.codec != Codec::ProRes {
+            match hw {
             Some(name) if name.ends_with("_nvenc") => {
                 a.extend([
                     "-c:v".into(),
@@ -562,8 +750,10 @@ impl ExportSettings {
                 a.extend([
                     "-maxrate".into(),
                     format!("{cap}"),
+                    // 缓冲只留 0.5s：以前给 4×上限，几秒的短片段能一口气花掉整块缓冲，
+                    // 实际体积会比上限高两三倍（4K30 预估 15MB、实际 42MB 就是这么来的）。
                     "-bufsize".into(),
-                    format!("{}", cap * 4),
+                    format!("{}", cap / 2),
                 ]);
             }
             Some(name) if name.ends_with("_qsv") => {
@@ -579,7 +769,7 @@ impl ExportSettings {
                     "-maxrate".into(),
                     format!("{cap}"),
                     "-bufsize".into(),
-                    format!("{}", cap * 4),
+                    format!("{}", cap / 2),
                 ]);
             }
             Some(name) if name.ends_with("_amf") => {
@@ -596,7 +786,7 @@ impl ExportSettings {
                     "-maxrate".into(),
                     format!("{cap}"),
                     "-bufsize".into(),
-                    format!("{}", cap * 4),
+                    format!("{}", cap / 2),
                 ]);
             }
             _ => {
@@ -610,16 +800,19 @@ impl ExportSettings {
                     match self.codec {
                         Codec::H264 => a.extend(["-qp".into(), "0".into()]),
                         Codec::H265 => a.extend(["-x265-params".into(), "lossless=1".into()]),
+                        Codec::ProRes => {}
                     }
                 } else {
                     a.extend(["-crf".into(), format!("{}", self.crf)]);
                     // 恒定质量不限制码率时，高分辨率/高帧率素材很容易导出成几百 MB，
                     // 这里按像素率给一个上限（VBV），画质不受影响的部分仍由 CRF 决定。
+                    // VBV 缓冲留 0.5s：给太大时，几秒的短片段会把整块缓冲一次花掉，
+                    // 实际体积远超预估（4K30 预估 15MB、实际 42MB）。
                     a.extend([
                         "-maxrate".into(),
                         format!("{cap}"),
                         "-bufsize".into(),
-                        format!("{}", cap * 4),
+                        format!("{}", cap / 2),
                     ]);
                     // aq-mode=3：自动方差 AQ，向暗部/平坦区多分码率，压暗部色块与色带。
                     match self.codec {
@@ -630,26 +823,35 @@ impl ExportSettings {
                         Codec::H265 => {
                             a.extend(["-x265-params".into(), "aq-mode=3".into()])
                         }
+                        Codec::ProRes => {}
                     }
                 }
             }
+            }
         }
         a.extend(["-pix_fmt".into(), pix.into()]);
-        if pix == "yuv420p10le" {
-            a.extend(["-profile:v".into(), "main10".into()]);
+        // 10 位编码需要显式声明 profile，否则播放器可能按 8 位解读。
+        if self.codec == Codec::H265 {
+            match pix {
+                "yuv420p10le" => a.extend(["-profile:v".into(), "main10".into()]),
+                "yuv422p10le" => a.extend(["-profile:v".into(), "main422-10".into()]),
+                "yuv444p10le" => a.extend(["-profile:v".into(), "main444-10".into()]),
+                _ => {}
+            }
         }
-        // 统一按 bt709 全流程标记，避免播放器按 bt601 解释导致偏色。
+        // 色彩标记必须与像素数据一致：P3/Rec.2020 在编码前已经做过真实色域转换，
+        // 这里写的是转换后的目标空间，播放器才能按正确原色/传递函数解释。
         a.extend([
             "-colorspace".into(),
-            "bt709".into(),
+            self.color_space.matrix().into(),
             "-color_primaries".into(),
-            "bt709".into(),
+            self.color_space.primaries().into(),
             "-color_trc".into(),
-            "bt709".into(),
+            self.color_space.transfer().into(),
             "-color_range".into(),
-            "tv".into(),
+            self.color_range.ffmpeg().into(),
         ]);
-        if self.container == Container::Mp4 {
+        if self.container.is_quicktime() {
             // hvc1 标签：Windows 自带的 HEVC 解码只认 hvc1，默认的 hev1 会无法预览。
             if self.codec == Codec::H265 {
                 a.extend(["-tag:v".into(), "hvc1".into()]);
@@ -678,14 +880,57 @@ impl ExportSettings {
         }
     }
 
-    /// 编码像素格式：无损/4:4:4 走 yuv444p，H.265 可选 10 位 4:2:0，其余 8 位 4:2:0。
+    /// 编码像素格式：ProRes 固定 4:2:2 10 位；无损固定 4:4:4；硬件编码只支持 4:2:0 8 位。
     fn pix_fmt(&self, hw: Option<&str>) -> &'static str {
-        if hw.is_none() && (self.lossless || self.chroma444) {
-            "yuv444p"
-        } else if hw.is_none() && self.depth10 && self.codec == Codec::H265 {
-            "yuv420p10le"
+        match self.codec {
+            Codec::ProRes => "yuv422p10le",
+            _ if hw.is_some() => "yuv420p",
+            _ if self.lossless => "yuv444p",
+            Codec::H264 => "yuv420p",
+            Codec::H265 => self.pixel_format.name(),
+        }
+    }
+
+    /// 编码前的 RGB→YUV 滤镜：把 sRGB 参考帧转到目标色彩空间/范围。
+    ///
+    /// Rec.709 + 限制范围是兼容路径，继续用 `scale`（已大量验证）；
+    /// 其它空间用 `colorspace` 滤镜做真实的原色转换与传递函数重编码。
+    fn encode_filter(&self, pix: &str) -> String {
+        // ProRes 的 MOV 封装按帧属性写 colr，必须走 colorspace 滤镜让帧带上完整标记；
+        // Rec.709 + 限制范围仍用已验证的 scale 路径。
+        if self.color_space == ColorSpace::Rec709
+            && self.color_range == ColorRange::Limited
+            && self.codec != Codec::ProRes
+        {
+            return format!(
+                "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd+full_chroma_int,format={pix}"
+            );
+        }
+        // colorspace 滤镜的 format 选项只认短名（yuv422p10 而不是 yuv422p10le）。
+        let out_fmt = match pix {
+            "yuv420p10le" => "yuv420p10",
+            "yuv422p10le" => "yuv422p10",
+            "yuv444p10le" => "yuv444p10",
+            _ => pix,
+        };
+        // 先把 RGB 转成 10 位 4:4:4 YUV，再让 colorspace 在 YUV 域做原色/传递函数转换：
+        // 该滤镜直接吃 RGB 时结果不对，YUV 输入下与标准矩阵的误差小于 1 个 8bit 台阶。
+        format!(
+            "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv444p10le,\
+colorspace=ispace=bt709:iprimaries=bt709:itrc=iec61966-2-1:irange=tv:space={}:primaries={}:trc={}:range={}:format={out_fmt}",
+            self.color_space.matrix(),
+            self.color_space.primaries(),
+            self.color_space.transfer(),
+            self.color_range.ffmpeg()
+        )
+    }
+
+    /// 编码器的输入像素格式：10 位输出用 16 位 RGB 送帧，避免调色结果先被压回 8 位。
+    fn input_pix(&self, pix: &str) -> &'static str {
+        if pix.ends_with("10le") {
+            "rgb48le"
         } else {
-            "yuv420p"
+            "rgb24"
         }
     }
 
@@ -700,10 +945,10 @@ impl ExportSettings {
             21..=24 => 0.12,
             _ => 0.07,
         };
-        if self.chroma444 {
+        if self.pixel_format.chroma444() {
             bpp *= 1.5;
         }
-        if self.depth10 {
+        if self.pixel_format.depth10() {
             bpp *= 1.25;
         }
         let raw = self.width as f64 * self.height as f64 * self.fps * bpp;
@@ -720,7 +965,16 @@ impl ExportSettings {
             AudioMode::Aac => 320_000,
             AudioMode::Lossless => 1_000_000,
         };
-        ((self.bitrate_cap() + audio) as f64 * seconds.max(0.0) / 8.0) as u64
+        if self.codec == Codec::ProRes {
+            // ProRes 422 HQ 约 3.4 bit/像素（1080p30 ≈ 220 Mbps），按像素率估算。
+            let video = self.width as f64 * self.height as f64 * self.fps * 3.4;
+            return ((video + audio as f64) * seconds.max(0.0) / 8.0) as u64;
+        }
+        // 硬件路径的目标码率约为上限的 3/4，软件 CRF 多数素材也不会顶满；
+        // 再加上与编码参数一致的 0.5s VBV 缓冲，避免短片段预估明显偏低。
+        let cap = self.bitrate_cap() as f64;
+        let video = cap * 0.75 * seconds.max(0.0) + cap * 0.5;
+        ((video + audio as f64 * seconds.max(0.0)) / 8.0) as u64
     }
 
     /// 解码端裁切滤镜（无裁切时为空串）。
@@ -746,6 +1000,7 @@ fn pick_hw_encoder(codec: Codec, w: u32, h: u32) -> Option<&'static str> {
     let names: &[&'static str] = match codec {
         Codec::H264 => &["h264_nvenc", "h264_qsv", "h264_amf"],
         Codec::H265 => &["hevc_nvenc", "hevc_qsv", "hevc_amf"],
+        Codec::ProRes => &[],
     };
     names.iter().copied().find(|name| probe_encoder(name, w, h))
 }
@@ -762,6 +1017,162 @@ fn probe_encoder(name: &str, w: u32, h: u32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// 按片段的缩放/偏移与播放速度拼解码滤镜链。
+///
+/// 画布固定为导出尺寸：先等比适配画布，再乘片段缩放，超出画布就居中裁切、
+/// 不足则补黑边；`offset` 是相对画布的归一化偏移，与预览里的拖动保持一致。
+fn clip_video_chain(
+    c: &Clip,
+    crop: &str,
+    w: u32,
+    h: u32,
+    speed: f64,
+) -> String {
+    let (cw, ch) = if c.width > 0 && c.height > 0 {
+        (c.width as f64, c.height as f64)
+    } else {
+        (w as f64, h as f64)
+    };
+    let fit = (w as f64 / cw).min(h as f64 / ch);
+    let s = c.scale.clamp(0.1, 4.0);
+    let fw = (((cw * fit * s).round() as u32).max(2)) & !1;
+    let fh = (((ch * fit * s).round() as u32).max(2)) & !1;
+    let ox = (c.offset_x * w as f64).round() as i64;
+    let oy = (c.offset_y * h as f64).round() as i64;
+    let geom = if fw <= w && fh <= h {
+        let px = ((w - fw) as i64 / 2 + ox).clamp(0, (w - fw) as i64);
+        let py = ((h - fh) as i64 / 2 + oy).clamp(0, (h - fh) as i64);
+        format!("scale={fw}:{fh}:flags=lanczos,pad={w}:{h}:{px}:{py}:color=black")
+    } else {
+        let cx = ((fw - w) as i64 / 2 - ox).clamp(0, (fw - w) as i64);
+        let cy = ((fh - h) as i64 / 2 - oy).clamp(0, (fh - h) as i64);
+        format!("scale={fw}:{fh}:flags=lanczos,crop={w}:{h}:{cx}:{cy}")
+    };
+    let mut chain = format!("{crop}{geom},setsar=1,format=rgb24");
+    if (speed - 1.0).abs() > 1e-3 {
+        chain.push_str(&format!(",setpts=PTS/{speed:.6}"));
+    }
+    chain
+}
+
+/// 图层内容在输出画布里的位置。
+///
+/// `full` 表示缩放后比画布大、已经按画布裁过，整帧都是内容；
+/// 否则内容只占 `fw×fh`，左上角在 `(px, py)`，合成时不能把补的黑边盖到下层。
+fn layer_content_rect(c: &Clip, w: u32, h: u32) -> (usize, usize, i64, i64, bool) {
+    let (cw, ch) = if c.width > 0 && c.height > 0 {
+        (c.width as f64, c.height as f64)
+    } else {
+        (w as f64, h as f64)
+    };
+    let fit = (w as f64 / cw).min(h as f64 / ch);
+    let s = c.scale.clamp(0.1, 4.0);
+    let fw = (((cw * fit * s).round() as u32).max(2)) & !1;
+    let fh = (((ch * fit * s).round() as u32).max(2)) & !1;
+    let ox = (c.offset_x * w as f64).round() as i64;
+    let oy = (c.offset_y * h as f64).round() as i64;
+    if fw <= w && fh <= h {
+        let px = ((w - fw) as i64 / 2 + ox).clamp(0, (w - fw) as i64);
+        let py = ((h - fh) as i64 / 2 + oy).clamp(0, (h - fh) as i64);
+        (fw as usize, fh as usize, px, py, false)
+    } else {
+        (fw as usize, fh as usize, 0, 0, true)
+    }
+}
+
+/// 把一层画面合成到画布：只拷内容矩形，补边区域保持透明（不遮住下层）。
+///
+/// `alpha` 小于 1 时按不透明度与下层做线性混合，用于画中画透明与淡入淡出。
+fn composite_layer(
+    canvas: &mut [u8],
+    layer: &[u8],
+    w: usize,
+    h: usize,
+    rect: (usize, usize, i64, i64, bool),
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return;
+    }
+    let (fw, fh, px, py, full) = rect;
+    if full || (fw >= w && fh >= h) {
+        let n = (w * h * 3).min(canvas.len()).min(layer.len());
+        if alpha >= 0.999 {
+            canvas[..n].copy_from_slice(&layer[..n]);
+        } else {
+            for i in 0..n {
+                let dst = canvas[i] as f32;
+                canvas[i] = (dst * (1.0 - alpha) + layer[i] as f32 * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        return;
+    }
+    for y in 0..fh {
+        let cy = py + y as i64;
+        if cy < 0 || cy >= h as i64 {
+            continue;
+        }
+        let x0 = px.max(0) as usize;
+        let x1 = ((px + fw as i64).max(0) as usize).min(w);
+        if x1 <= x0 {
+            continue;
+        }
+        let row = cy as usize * w * 3;
+        let dst = &mut canvas[row + x0 * 3..row + x1 * 3];
+        let src = &layer[row + x0 * 3..row + x1 * 3];
+        if alpha >= 0.999 {
+            dst.copy_from_slice(src);
+        } else {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d = (*d as f32 * (1.0 - alpha) + *s as f32 * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// 单层画面按不透明度压暗到黑底上（等价于把整层与黑场混合）。
+fn fade_rgb_over_black(rgb: &mut [u8], alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha >= 0.999 {
+        return;
+    }
+    for v in rgb.iter_mut() {
+        *v = (*v as f32 * alpha).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// 10 位 RGB 帧的淡入淡出：在 16 位端口上相乘，避免先压回 8 位。
+fn fade_rgb16_over_black(px: &mut [u16], alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha >= 0.999 {
+        return;
+    }
+    for v in px.iter_mut() {
+        *v = (*v as f32 * alpha).round().clamp(0.0, 65535.0) as u16;
+    }
+}
+
+/// `atempo` 单次只支持 0.5–2.0，用多级串联覆盖 0.25–4.0。
+fn atempo_chain(speed: f64) -> String {
+    let mut left = speed.clamp(0.05, 16.0);
+    let mut parts: Vec<String> = Vec::new();
+    while left > 2.0 + 1e-6 {
+        parts.push("atempo=2.0".to_string());
+        left /= 2.0;
+    }
+    while left < 0.5 - 1e-6 {
+        parts.push("atempo=0.5".to_string());
+        left /= 0.5;
+    }
+    parts.push(format!("atempo={left:.6}"));
+    parts.join(",")
 }
 
 /// 按时间轴导出整段视频。
@@ -782,8 +1193,13 @@ pub fn export(
     let h = (settings.height & !1).max(16);
     let fps = settings.fps.clamp(1.0, 240.0);
 
-    // 显卡编码器只支持 4:2:0，无损/4:4:4/10 位必须走 CPU；探测失败也回退 CPU。
-    let hw = if settings.hardware && !settings.lossless && !settings.chroma444 && !settings.depth10
+    // 显卡编码器只支持 4:2:0 8 位 + Rec.709 限制范围；无损/色深/色域/ProRes 必须走 CPU。
+    let hw = if settings.hardware
+        && !settings.lossless
+        && settings.codec != Codec::ProRes
+        && settings.pixel_format == PixelFormat::Yuv420p
+        && settings.color_space == ColorSpace::Rec709
+        && settings.color_range == ColorRange::Limited
     {
         pick_hw_encoder(settings.codec, w, h)
     } else {
@@ -792,9 +1208,9 @@ pub fn export(
     let enc_label = hw.unwrap_or_else(|| settings.codec.name());
 
     let temp = TempDir::new("chroma-export")?;
-    // 按可见区段编码：多轨时每个时间段只取最上层片段，空隙补黑场；
+    // 按可见区段编码：区段内所有视频层从下到上合成，空隙补黑场；
     // 这样导出的画面与预览看到的完全一致。
-    let segments = project.visible_segments();
+    let segments = project.layer_segments();
     let total_frames: f64 = segments
         .iter()
         .map(|s| ((s.end - s.start) * fps).ceil().max(1.0))
@@ -807,16 +1223,20 @@ pub fn export(
         if dur <= 0.01 {
             continue;
         }
-        // 该区段看得见的片段（空隙为 None，按黑场处理）。
+        // 音频仍取最上层片段；画面按 `seg.layers` 从下到上合成。
         let clip = seg
-            .clip
-            .and_then(|i| project.clips.get(i))
+            .layers
+            .last()
+            .and_then(|&i| project.clips.get(i))
             .filter(|c| c.duration() > 0.0);
-        // 片段内的源入点：片段起点可能早于区段起点。
+        // 片段内的源入点：片段起点可能早于区段起点；快放/慢放要按速度换算素材时间。
         let src_in = clip
-            .map(|c| c.in_s + (seg.start - c.start_s).max(0.0))
+            .map(|c| c.source_time((seg.start - c.start_s).max(0.0)))
             .unwrap_or(0.0);
-        let has_audio = clip.map_or(false, |c| c.has_audio);
+        let speed = clip.map_or(1.0, |c| c.speed.clamp(0.05, 8.0));
+        let src_span = dur * speed;
+        let volume = clip.map_or(0.0, |c| if c.muted { 0.0 } else { c.volume });
+        let has_audio = clip.map_or(false, |c| c.has_audio) && volume > 0.001;
         let clip_start = seg.start;
         let part = temp
             .0
@@ -831,13 +1251,16 @@ pub fn export(
         } else {
             settings.threads
         };
-        let mem_cap = (768usize * 1024 * 1024) / (frame_bytes * 4);
+        // 每个工作线程约 4 帧在途 + 一块线性光图像（4K 约 100MB）。
+        // 预算给足一些，让工作线程数能铺满逻辑核：帧内已改成串行，
+        // 并行全靠这些线程，线程数不够就会直接慢几倍。
+        let mem_cap = (1536usize * 1024 * 1024) / (frame_bytes * 4);
         let workers = requested.clamp(1, 32).min(mem_cap.max(1));
 
         // 1) 编码器：从 stdin 吃裸 RGB 帧，音频直接从源文件按入出点裁。
         // 10 位输出时逐像素传 16 位 RGB（rgb48le），避免调色结果先被压回 8 位。
         let pix = settings.pix_fmt(hw);
-        let in_pix = if pix == "yuv420p10le" { "rgb48le" } else { "rgb24" };
+        let in_pix = settings.input_pix(pix);
         let mut enc_args: Vec<String> = vec![
             "-y".into(),
             "-v".into(),
@@ -855,29 +1278,63 @@ pub fn export(
         ];
         if has_audio {
             enc_args.extend(["-ss".into(), format!("{src_in:.3}")]);
-            enc_args.extend(["-t".into(), format!("{dur:.3}")]);
+            enc_args.extend(["-t".into(), format!("{src_span:.3}")]);
             enc_args.push("-i".into());
             enc_args.push(clip.map(|c| c.path.clone()).unwrap_or_default());
         } else {
             enc_args.extend([
                 "-f".into(),
                 "lavfi".into(),
+                // 音轨比画面多留一点：极短分段里 `-shortest` 会按音频截断，
+                // 音频若恰好等于分段时长，唯一的画面帧会被裁掉。
                 "-t".into(),
-                format!("{dur:.3}"),
+                format!("{:.3}", dur + 0.2),
                 "-i".into(),
                 "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
             ]);
         }
-        // 显式指定 RGB→YUV 的矩阵与范围，避免不同机器上自动选择 bt601 造成偏色。
+        // 显式指定输入的 RGB 范围与矩阵，按所选色彩空间做真实色域转换，
+        // 避免不同机器上自动选择 bt601 造成偏色。
         enc_args.extend([
             "-map".into(),
             "0:v:0".into(),
             "-map".into(),
             "1:a:0".into(),
             "-vf".into(),
-            format!("scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd+full_chroma_int,format={pix}"),
+            settings.encode_filter(pix),
         ]);
         enc_args.extend(settings.video_args(hw));
+        // 片段音量与变速：atempo 负责把音频时长对齐到变速后的画面，
+        // volume 支持 0–2 倍增益；静音片段上面已经换成 anullsrc。
+        if has_audio {
+            let mut af: Vec<String> = Vec::new();
+            if (volume - 1.0).abs() > 1e-3 {
+                af.push(format!("volume={volume:.4}"));
+            }
+            if (speed - 1.0).abs() > 1e-3 {
+                af.push(atempo_chain(speed));
+            }
+            // 淡入淡出按时间轴时间计算；区段可能从片段中间开始，时长按剩余部分收窄。
+            if let Some(c) = clip {
+                let local0 = (seg.start - c.start_s).max(0.0);
+                let fade_in = (c.fade_in_s - local0).max(0.0);
+                if fade_in > 0.01 {
+                    af.push(format!("afade=t=in:st=0:d={fade_in:.4}"));
+                }
+                let fade_out = c.fade_out_s.clamp(0.0, c.duration());
+                if fade_out > 0.01 {
+                    let out_start = (c.duration() - fade_out - local0).max(0.0);
+                    let out_dur = (c.duration() - (local0 + out_start)).max(0.0);
+                    if out_dur > 0.01 && out_start < dur - 0.005 {
+                        af.push(format!("afade=t=out:st={out_start:.4}:d={out_dur:.4}"));
+                    }
+                }
+            }
+            // 末尾补静音再交给 `-shortest` 收口：否则变速/极短分段时音频可能
+            // 比画面早结束，导致分段丢画面帧、concat 后时长错乱。
+            af.push("apad=pad_dur=0.2".into());
+            enc_args.extend(["-af".into(), af.join(",")]);
+        }
         // 用户指定线程数时，同时限制软件编码器线程，避免和调色线程抢核心。
         if hw.is_none() && settings.threads > 0 {
             enc_args.extend(["-threads".into(), format!("{workers}")]);
@@ -902,6 +1359,190 @@ pub fn export(
         let enc_errs = drain_stderr(&mut enc);
         let mut enc_in = enc.stdin.take().ok_or("无法写入编码器")?;
 
+        // 多层区段：每层一条解码流，逐帧调色后按轨道顺序合成到画布。
+        // 单层/空段仍走下面的原路径，避免破坏已验证的导出性能。
+        if seg.layers.len() > 1 {
+            let color = project.params.color.for_export();
+            let frame_count = ((dur * fps).ceil() as usize).max(1);
+            let mut receivers = Vec::new();
+            let mut readers = Vec::new();
+            let mut decoders = Vec::new();
+            let mut dec_errs = Vec::new();
+            let mut metas = Vec::new();
+            let mut layer_clips: Vec<&Clip> = Vec::new();
+
+            for &li in &seg.layers {
+                let Some(c) = project.clips.get(li) else {
+                    continue;
+                };
+                let src_in = c.source_time((seg.start - c.start_s).max(0.0));
+                let speed = c.speed.clamp(0.05, 8.0);
+                let meta = layer_content_rect(c, w, h);
+                let mut dec_cmd = command(&tool_path("ffmpeg"));
+                dec_cmd.args(["-v", "error"]);
+                dec_cmd.args(["-ss", &format!("{src_in:.3}")]);
+                if settings.threads > 0 {
+                    dec_cmd.args(["-threads", &format!("{workers}")]);
+                }
+                dec_cmd.arg("-i").arg(&c.path);
+                if settings.threads > 0 {
+                    dec_cmd.args(["-filter_threads", &format!("{workers}")]);
+                }
+                let crop = settings.crop_filter();
+                let filter = clip_video_chain(c, &crop, w, h, speed);
+                dec_cmd.args([
+                    "-t",
+                    &format!("{dur:.3}"),
+                    "-an",
+                    "-vf",
+                    &filter,
+                    "-r",
+                    &format!("{fps}"),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ]);
+                let mut child = dec_cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("无法启动第 {} 层解码器：{e}", li + 1))?;
+                let err = drain_stderr(&mut child);
+                let out = child.stdout.take().ok_or("无法读取解码器输出")?;
+                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+                let handle = std::thread::spawn(move || -> std::io::Result<()> {
+                    let mut out = out;
+                    let mut buf = vec![0u8; frame_bytes];
+                    loop {
+                        let n = read_full(&mut out, &mut buf)?;
+                        if n < frame_bytes {
+                            break;
+                        }
+                        if tx.send(buf.clone()).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                });
+                receivers.push(rx);
+                readers.push(handle);
+                decoders.push(child);
+                dec_errs.push(err);
+                metas.push(meta);
+                layer_clips.push(c);
+            }
+
+            let pipe = ColorPipeline::new(&color);
+            let mut canvas = vec![0u8; frame_bytes];
+            let mut canvas16: Vec<u8> = Vec::new();
+            let mut write_err: Option<String> = None;
+            for n in 0..frame_count {
+                canvas.fill(0);
+                for (pos, rx) in receivers.iter().enumerate() {
+                    // 某一层提前结束时保持黑场，不影响其它层继续合成。
+                    if let Ok(buf) = rx.recv() {
+                        let mut img = pipe.decode(&buf, w as usize, h as usize);
+                        let t = seg.start + n as f64 / fps;
+                        grade(&mut img, t);
+                        let mut rgb = vec![0u8; frame_bytes];
+                        pipe.to_rgb8(&mut img, &mut rgb);
+                        let alpha = layer_clips
+                            .get(pos)
+                            .map(|c| c.opacity_at(t - c.start_s))
+                            .unwrap_or(1.0);
+                        composite_layer(
+                            &mut canvas,
+                            &rgb,
+                            w as usize,
+                            h as usize,
+                            metas[pos],
+                            alpha,
+                        );
+                    }
+                }
+                // 多层合成目前在 8 位画布上完成；10 位输出时扩到 16 位再送编码器，
+                // 至少不会在编码入口再压一次位深。
+                let frame: &[u8] = if in_pix == "rgb48le" {
+                    canvas16.clear();
+                    canvas16.reserve(frame_bytes * 2);
+                    for &v in &canvas {
+                        canvas16.extend_from_slice(&(v as u16 * 257).to_le_bytes());
+                    }
+                    &canvas16
+                } else {
+                    &canvas
+                };
+                if let Err(e) = enc_in.write_all(frame) {
+                    write_err = Some(e.to_string());
+                    break;
+                }
+                done_frames += 1;
+                if done_frames % 2 == 0 {
+                    let p = (done_frames as f32 / total_frames as f32).min(0.97);
+                    progress(
+                        p,
+                        format!(
+                            "合成区段 {}/{}（{} 层，{enc_label}）：{}/{} 帧",
+                            index + 1,
+                            segments.len(),
+                            seg.layers.len(),
+                            done_frames,
+                            total_frames as usize
+                        ),
+                    );
+                }
+            }
+
+            // 先丢接收端再等线程：避免解码器在满管道上永久阻塞。
+            drop(receivers);
+            drop(enc_in);
+            for handle in readers {
+                let _ = handle.join();
+            }
+            let mut dec_ok = true;
+            let mut tails: Vec<String> = Vec::new();
+            for (mut child, err) in decoders.into_iter().zip(dec_errs.into_iter()) {
+                if !child.wait().map(|s| s.success()).unwrap_or(false) {
+                    dec_ok = false;
+                }
+                let tail = stderr_tail(err);
+                if !tail.is_empty() {
+                    tails.push(tail);
+                }
+            }
+            if let Some(e) = write_err {
+                let _ = enc.kill();
+                return Err(format!(
+                    "写入编码器失败：{e}｜{}",
+                    stderr_tail(enc_errs)
+                ));
+            }
+            if !dec_ok {
+                let _ = enc.kill();
+                return Err(format!(
+                    "区段 {} 多层解码失败：{}",
+                    index + 1,
+                    tails.join(" | ")
+                ));
+            }
+            let enc_status = enc.wait().map_err(|e| e.to_string())?;
+            if !enc_status.success() {
+                return Err(format!(
+                    "区段 {} 编码失败：{}",
+                    index + 1,
+                    stderr_tail(enc_errs)
+                ));
+            }
+            if !part.is_file() {
+                return Err(format!("区段 {} 没有产出文件", index + 1));
+            }
+            parts.push(part);
+            continue;
+        }
+
         // 2) 解码器：先裁切，再按输出规格等比缩放 + 补边，保证每帧都是 w×h。
         //    空隙区段没有素材，直接用 lavfi 的黑场当输入。
         let mut dec_cmd = command(&tool_path("ffmpeg"));
@@ -917,10 +1558,8 @@ pub fn export(
                 if settings.threads > 0 {
                     dec_cmd.args(["-filter_threads", &format!("{workers}")]);
                 }
-                format!(
-                    "{}scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24",
-                    settings.crop_filter()
-                )
+                let crop = settings.crop_filter();
+                clip_video_chain(c, &crop, w, h, speed)
             }
             None => {
                 dec_cmd.args([
@@ -977,14 +1616,19 @@ pub fn export(
 
         // 每段素材都按用户选的输入空间解码；处理器不跨线程，所以每个工作线程自建一份。
         let color = project.params.color.for_export();
-        let depth10 = pix == "yuv420p10le";
+        let depth10 = in_pix == "rgb48le";
+        // 淡入淡出/不透明度按时间轴时间求值；每个线程各持一份片段快照。
+        let fade_clip = clip.cloned();
         let mut write_err: Option<String> = None;
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let rx = Arc::clone(&raw_rx);
                 let tx = out_tx.clone();
                 let color = color.clone();
+                let fade_clip = fade_clip.clone();
                 scope.spawn(move || {
+                    // 帧级已经并行，帧内再开 rayon 只会互相抢核。
+                    chroma_color::pipeline::set_thread_serial(true);
                     let pipe = ColorPipeline::new(&color);
                     let mut px16: Vec<u16> = Vec::new();
                     loop {
@@ -994,8 +1638,13 @@ pub fn export(
                         let mut img = pipe.decode(&buf, w as usize, h as usize);
                         let t = (clip_start + frame_index as f64 / fps).min(clip_start + dur);
                         grade(&mut img, t);
+                        let alpha = fade_clip
+                            .as_ref()
+                            .map(|c| c.opacity_at(t - c.start_s))
+                            .unwrap_or(1.0);
                         let rgb = if depth10 {
                             pipe.to_rgb16(&mut img, &mut px16);
+                            fade_rgb16_over_black(&mut px16, alpha);
                             let mut bytes = Vec::with_capacity(px16.len() * 2);
                             for v in &px16 {
                                 bytes.extend_from_slice(&v.to_le_bytes());
@@ -1004,6 +1653,7 @@ pub fn export(
                         } else {
                             let mut rgb = vec![0u8; frame_bytes];
                             pipe.to_rgb8(&mut img, &mut rgb);
+                            fade_rgb_over_black(&mut rgb, alpha);
                             rgb
                         };
                         if tx.send((frame_index, rgb)).is_err() {
@@ -1112,7 +1762,7 @@ pub fn export(
             "copy".into(),
         ];
         // 与片段保持一致：moov 前置，播放器/资源管理器预览不必先扫到文件尾。
-        if settings.container == Container::Mp4 {
+        if settings.container.is_quicktime() {
             cat_args.extend(["-movflags".into(), "+faststart".into()]);
         }
         cat_args.push(out.to_string_lossy().to_string());
@@ -1126,6 +1776,94 @@ pub fn export(
                 String::from_utf8_lossy(&out_run.stderr).trim()
             ));
         }
+    }
+
+    // 独立音频轨：视频片段的原声已经烘进各区间，这里把 A1/A2 的音频片段
+    // 按时间轴位置延迟后混到成片音轨上。
+    let audio_clips: Vec<&Clip> = project
+        .clips
+        .iter()
+        .filter(|c| {
+            c.is_audio()
+                && c.has_audio
+                && !c.muted
+                && c.volume > 0.001
+                && !project.track_muted(project::MediaKind::Audio, c.track)
+        })
+        .collect();
+    if !audio_clips.is_empty() {
+        progress(0.99, "混合音频轨…".to_string());
+        let mixed = temp
+            .0
+            .join(format!("mixed_out.{}", settings.container.ext()));
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            out.to_string_lossy().to_string(),
+        ];
+        let mut filters: Vec<String> = Vec::new();
+        for (n, c) in audio_clips.iter().enumerate() {
+            args.push("-i".into());
+            args.push(c.path.clone());
+            let delay = (c.start_s * 1000.0).round().max(0.0) as i64;
+            // 音频片段自己的淡入淡出：atrim 之后从 0 开始计时，按裁剪后的时长收口。
+            let mut extra = String::new();
+            let dur = c.duration();
+            let fade_in = c.fade_in_s.clamp(0.0, dur);
+            if fade_in > 0.01 {
+                extra.push_str(&format!(",afade=t=in:st=0:d={fade_in:.4}"));
+            }
+            let fade_out = c.fade_out_s.clamp(0.0, dur);
+            if fade_out > 0.01 {
+                extra.push_str(&format!(
+                    ",afade=t=out:st={:.4}:d={fade_out:.4}",
+                    (dur - fade_out).max(0.0)
+                ));
+            }
+            filters.push(format!(
+                "[{}:a:0]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,{},volume={:.4}{extra},adelay={delay}:all=1[a{n}]",
+                n + 1,
+                c.in_s,
+                c.out_s,
+                atempo_chain(c.speed.clamp(0.05, 8.0)),
+                c.volume,
+            ));
+        }
+        let labels: String = (0..audio_clips.len()).map(|n| format!("[a{n}]")).collect();
+        filters.push(format!(
+            "[0:a:0]{labels}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[aout]",
+            audio_clips.len() + 1
+        ));
+        args.extend([
+            "-filter_complex".into(),
+            filters.join(";"),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "[aout]".into(),
+            "-c:v".into(),
+            "copy".into(),
+        ]);
+        args.extend(settings.audio_args(settings.container));
+        args.extend(["-ar".into(), "48000".into(), "-ac".into(), "2".into()]);
+        if settings.container.is_quicktime() {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.push(mixed.to_string_lossy().to_string());
+        let run = command(&tool_path("ffmpeg"))
+            .args(&args)
+            .output()
+            .map_err(|e| format!("启动音频混合失败：{e}"))?;
+        if !run.status.success() {
+            return Err(format!(
+                "音频混合失败：{}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ));
+        }
+        let _ = std::fs::remove_file(out);
+        std::fs::rename(&mixed, out).map_err(|e| format!("写出文件失败：{e}"))?;
     }
 
     progress(1.0, "导出完成".to_string());

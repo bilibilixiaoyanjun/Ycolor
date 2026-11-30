@@ -196,31 +196,44 @@ impl ParametricCurve {
 }
 
 /// 完整曲线组：参数曲线 → 主 RGB 点曲线 → 单通道点曲线。
+///
+/// 逐像素求值改为 1024 项查表：点曲线原本每像素每通道都要二分查找，
+/// 1080p 一帧三个通道合计上千万次比较，是曲线环节的主要开销。
 pub struct CurveSet {
-    param: ParametricCurve,
-    rgb: PointCurve,
-    r: PointCurve,
-    g: PointCurve,
-    b: PointCurve,
+    lut: [[f32; CURVE_LUT_N]; 3],
     identity: bool,
 }
 
+const CURVE_LUT_N: usize = 1024;
+
 impl CurveSet {
     pub fn build(p: &CurveParams) -> Self {
+        let identity = p.is_identity();
+        let mut table = Self {
+            lut: [[0.0; CURVE_LUT_N]; 3],
+            identity,
+        };
+        if identity {
+            return table;
+        }
         let param = ParametricCurve::new(p);
         let rgb = PointCurve::new(&p.point_rgb);
         let r = PointCurve::new(&p.point_red);
         let g = PointCurve::new(&p.point_green);
         let b = PointCurve::new(&p.point_blue);
-        let identity = p.is_identity();
-        Self {
-            param,
-            rgb,
-            r,
-            g,
-            b,
-            identity,
+        for ch in 0..3 {
+            for i in 0..CURVE_LUT_N {
+                let x = i as f32 / (CURVE_LUT_N - 1) as f32;
+                let x = param.eval(x);
+                let x = rgb.eval(x);
+                table.lut[ch][i] = match ch {
+                    0 => r.eval(x),
+                    1 => g.eval(x),
+                    _ => b.eval(x),
+                };
+            }
         }
+        table
     }
 
     pub fn is_identity(&self) -> bool {
@@ -232,12 +245,13 @@ impl CurveSet {
         if self.identity {
             return v;
         }
-        let x = self.param.eval(v);
-        let x = self.rgb.eval(x);
-        match ch {
-            0 => self.r.eval(x),
-            1 => self.g.eval(x),
-            _ => self.b.eval(x),
+        let x = v.clamp(0.0, 1.0) * (CURVE_LUT_N - 1) as f32;
+        let i = x as usize;
+        let f = x - i as f32;
+        let table = &self.lut[ch.min(2)];
+        if i + 1 >= CURVE_LUT_N {
+            return table[CURVE_LUT_N - 1];
         }
+        table[i] + (table[i + 1] - table[i]) * f
     }
 }

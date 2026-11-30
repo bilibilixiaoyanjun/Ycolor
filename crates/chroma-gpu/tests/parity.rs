@@ -265,7 +265,7 @@ fn assert_preview_close_lut(
     }
     let cpu = cpu_preview(&rgb8, w, h, p, Some(1.0), lut);
     let gpu_out = gpu
-        .grade_preview(&rgb8, w, h, p, Some(1.0), lut)
+        .grade_preview(&rgb8, w, h, p, Some(1.0), lut, None)
         .expect("GPU 预览调色失败");
     let mut worst = 0u8;
     for (a, b) in cpu.iter().zip(gpu_out.iter()) {
@@ -422,3 +422,96 @@ fn parity_spatial_preview() {
     assert_preview_close("spatial-preview", &spatial_params(30.0, 40.0, 25.0));
 }
 
+/// 细节类（锐化/降噪）参数；双边滤波的 exp 精度差允许略大的容差。
+fn detail_params(sharpen: f32, noise_luma: f32, noise_color: f32) -> GradeParams {
+    let mut p = basic_params();
+    p.detail.sharpen_amount = sharpen;
+    p.detail.sharpen_radius = 1.2;
+    p.detail.sharpen_detail = 40.0;
+    p.detail.sharpen_masking = 25.0;
+    p.detail.noise_luminance = noise_luma;
+    p.detail.noise_color = noise_color;
+    p
+}
+
+fn assert_close_tol(name: &str, p: &GradeParams, tol: f32) {
+    if let Some(worst) = measure(name, p) {
+        assert!(worst <= tol, "[{name}] GPU 与 CPU 偏差 {worst:.3e} 超过容差 {tol:.3e}");
+    }
+}
+
+#[test]
+fn parity_sharpen() {
+    assert_close_tol("sharpen", &detail_params(90.0, 0.0, 0.0), 5e-4);
+}
+
+#[test]
+fn parity_denoise_luminance() {
+    assert_close_tol("denoise-luma", &detail_params(0.0, 60.0, 0.0), 5e-4);
+}
+
+#[test]
+fn parity_denoise_color() {
+    assert_close_tol("denoise-color", &detail_params(0.0, 0.0, 70.0), 5e-4);
+}
+
+#[test]
+fn parity_detail_all() {
+    assert_close_tol("detail-all", &detail_params(80.0, 55.0, 65.0), 1e-3);
+}
+
+#[test]
+fn parity_detail_preview() {
+    assert_preview_close("detail-preview", &detail_params(80.0, 55.0, 65.0));
+}
+
+
+/// 非默认输入空间（P3）：GPU 用 OCIO 等价矩阵解码，整条预览链路必须和
+/// CPU 的「OCIO 解码 → 调色 → sRGB 编码」一致（8bit 量化差 3 LSB 以内）。
+#[test]
+fn parity_matrix_input_preview() {
+    let settings = chroma_color::ColorSettings {
+        input: "sRGB Encoded P3-D65".to_string(),
+        ..Default::default()
+    };
+    let matrix = match chroma_color::ocio::input_matrix(&settings) {
+        Some(m) => m,
+        None => {
+            eprintln!("[matrix] 配置里没有 P3，跳过");
+            return;
+        }
+    };
+    let gpu = match Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[matrix] 跳过 GPU 对齐：{e}");
+            return;
+        }
+    };
+    let (w, h) = (37usize, 23usize);
+    let mut rgb8 = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            rgb8.push(((x * 7 + y * 3) % 256) as u8);
+            rgb8.push(((x * 2 + y * 11 + 40) % 256) as u8);
+            rgb8.push((255 - (x * 5 + y * 9) % 256) as u8);
+        }
+    }
+    let p = full_params();
+    let pipe = chroma_color::ColorPipeline::new(&settings);
+    let mut img = pipe.decode(&rgb8, w, h);
+    chroma_color::apply_at(&mut img, &p, Some(1.0));
+    let mut cpu = Vec::new();
+    pipe.to_rgb8(&img, &mut cpu);
+    let gpu_out = gpu
+        .grade_preview(&rgb8, w, h, &p, Some(1.0), None, Some(&matrix))
+        .expect("GPU 预览调色失败");
+    let mut worst = 0u8;
+    for i in 0..w * h {
+        for c in 0..3 {
+            worst = worst.max(cpu[i * 3 + c].abs_diff(gpu_out[i * 4 + c]));
+        }
+    }
+    eprintln!("[matrix] 预览最大量化误差 {worst} LSB");
+    assert!(worst <= 3, "[matrix] GPU 预览与 CPU 偏差 {worst} LSB 超过容差 3");
+}

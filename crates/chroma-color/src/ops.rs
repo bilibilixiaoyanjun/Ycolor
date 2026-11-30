@@ -111,7 +111,15 @@ pub fn hsl_adjust(e: [f32; 3], hsl: &Hsl) -> [f32; 3] {
     if chroma_gate <= 0.0 {
         return e;
     }
-    let hdeg = c[0] * 360.0;
+    let (dh, ds, dl) = hsl_offsets(hsl, c[0] * 360.0);
+    c[0] = (c[0] + dh * chroma_gate).rem_euclid(1.0);
+    c[1] = (c[1] * (1.0 + ds * chroma_gate)).clamp(0.0, 1.0);
+    c[2] = (c[2] * (1.0 + dl * chroma_gate)).clamp(0.0, 1.0);
+    hsl_to_rgb(c)
+}
+
+/// 给定色相角，累加 8 个色带的 (色相/饱和度/亮度) 调整量。
+fn hsl_offsets(hsl: &Hsl, hdeg: f32) -> (f32, f32, f32) {
     let bands = hsl.bands();
     let mut dh = 0.0;
     let mut ds = 0.0;
@@ -138,10 +146,62 @@ pub fn hsl_adjust(e: [f32; 3], hsl: &Hsl) -> [f32; 3] {
         // 亮度按比例缩放而不是加固定量，否则暗部会被直接压到 0，出现黑块/断层。
         dl += b.luminance / 100.0 * 0.5 * w;
     }
-    c[0] = (c[0] + dh * chroma_gate).rem_euclid(1.0);
-    c[1] = (c[1] * (1.0 + ds * chroma_gate)).clamp(0.0, 1.0);
-    c[2] = (c[2] * (1.0 + dl * chroma_gate)).clamp(0.0, 1.0);
-    hsl_to_rgb(c)
+    (dh, ds, dl)
+}
+
+/// HSL 色带权重的预计算表（1° 分辨率，逐帧构建一次）。
+///
+/// 原实现每个像素都要跑 8 个色带的循环和多次取模，1080p 一帧要几十毫秒；
+/// 色带权重只跟色相有关，按 1° 预计算后逐像素只需一次查表。
+pub struct HslTable {
+    dh: [f32; 360],
+    ds: [f32; 360],
+    dl: [f32; 360],
+    identity: bool,
+}
+
+impl HslTable {
+    pub fn new(hsl: &Hsl) -> Self {
+        let mut table = Self {
+            dh: [0.0; 360],
+            ds: [0.0; 360],
+            dl: [0.0; 360],
+            identity: hsl.is_identity(),
+        };
+        if table.identity {
+            return table;
+        }
+        for deg in 0..360 {
+            let (dh, ds, dl) = hsl_offsets(hsl, deg as f32);
+            table.dh[deg] = dh;
+            table.ds[deg] = ds;
+            table.dl[deg] = dl;
+        }
+        table
+    }
+
+    #[inline]
+    pub fn adjust(&self, e: [f32; 3]) -> [f32; 3] {
+        if self.identity {
+            return e;
+        }
+        let mut c = rgb_to_hsl(e);
+        let chroma_gate = smoothstep(0.02, 0.18, c[1]);
+        if chroma_gate <= 0.0 {
+            return e;
+        }
+        let x = c[0] * 360.0;
+        let i = (x as usize) % 360;
+        let j = (i + 1) % 360;
+        let f = x - x.floor();
+        let dh = self.dh[i] + (self.dh[j] - self.dh[i]) * f;
+        let ds = self.ds[i] + (self.ds[j] - self.ds[i]) * f;
+        let dl = self.dl[i] + (self.dl[j] - self.dl[i]) * f;
+        c[0] = (c[0] + dh * chroma_gate).rem_euclid(1.0);
+        c[1] = (c[1] * (1.0 + ds * chroma_gate)).clamp(0.0, 1.0);
+        c[2] = (c[2] * (1.0 + dl * chroma_gate)).clamp(0.0, 1.0);
+        hsl_to_rgb(c)
+    }
 }
 
 fn wrap_deg(d: f32) -> f32 {
@@ -157,73 +217,114 @@ fn wrap_deg(d: f32) -> f32 {
 
 /// 三向颜色分级。
 pub fn color_grading(e: [f32; 3], g: &ColorGrading) -> [f32; 3] {
-    if g.is_identity() {
-        return e;
-    }
-    let l = luma(e).clamp(0.0, 1.0);
-    // balance 移动三区的交界，blending 加宽交叠。
-    let shift = (g.balance / 100.0) * 0.18;
-    let soft = 0.18 + (g.blending / 100.0) * 0.32;
-    let lo = 0.33 + shift;
-    let hi = 0.66 + shift;
-    let w_sh = 1.0 - smoothstep(lo - soft, lo + soft, l);
-    let w_hi = smoothstep(hi - soft, hi + soft, l);
-    let w_mid = (1.0 - w_sh - w_hi).clamp(0.0, 1.0);
-
-    let mut out = e;
-    for (wheel, w) in [
-        (&g.shadows, w_sh),
-        (&g.midtones, w_mid),
-        (&g.highlights, w_hi),
-    ] {
-        if w <= 1e-4 {
-            continue;
-        }
-        out = apply_wheel(out, wheel.hue, wheel.saturation, wheel.luminance, w);
-    }
-    // 全局色轮最后叠加，覆盖整幅画面。
-    if !g.global.is_identity() {
-        out = apply_wheel(
-            out,
-            g.global.hue,
-            g.global.saturation,
-            g.global.luminance,
-            1.0,
-        );
-    }
-    out
+    GradingTable::new(g).apply(e)
 }
 
-fn apply_wheel(e: [f32; 3], hue_deg: f32, sat: f32, lum: f32, weight: f32) -> [f32; 3] {
-    let mut out = e;
-    if sat > 0.0 {
-        let tint = hsl_to_rgb([(hue_deg / 360.0).rem_euclid(1.0), 1.0, 0.5]);
-        // 去掉亮度分量，保证上色不改变整体明暗。
+/// 预计算好的色轮参数：色相方向、单位强度、亮度增量都与像素无关。
+#[derive(Clone, Copy)]
+struct WheelPrep {
+    dir: [f32; 3],
+    /// saturation/100 * 0.9
+    k: f32,
+    /// luminance/100 * 0.2
+    lum: f32,
+}
+
+impl WheelPrep {
+    fn new(w: &crate::params::Wheel) -> Option<Self> {
+        if w.is_identity() {
+            return None;
+        }
+        let tint = hsl_to_rgb([(w.hue / 360.0).rem_euclid(1.0), 1.0, 0.5]);
         let tl = luma(tint);
-        let dir = [tint[0] - tl, tint[1] - tl, tint[2] - tl];
-        // 乘性上色：纯黑仍是纯黑，不会把暗部的 8bit 噪声直接抬成蓝斑/色块。
-        let k = (sat / 100.0) * 0.9 * weight;
-        let g = [
-            (1.0 + dir[0] * k).max(0.0),
-            (1.0 + dir[1] * k).max(0.0),
-            (1.0 + dir[2] * k).max(0.0),
-        ];
-        out = [
-            (out[0] * g[0]).clamp(0.0, 1.0),
-            (out[1] * g[1]).clamp(0.0, 1.0),
-            (out[2] * g[2]).clamp(0.0, 1.0),
-        ];
+        Some(Self {
+            dir: [tint[0] - tl, tint[1] - tl, tint[2] - tl],
+            k: (w.saturation / 100.0) * 0.9,
+            lum: (w.luminance / 100.0) * 0.2,
+        })
     }
-    if lum != 0.0 {
-        // 同样用加法而不是按亮度比例缩放，避免暗部被放大出噪声。
-        let d = (lum / 100.0) * 0.2 * weight;
-        out = [
-            (out[0] + d).clamp(0.0, 1.0),
-            (out[1] + d).clamp(0.0, 1.0),
-            (out[2] + d).clamp(0.0, 1.0),
-        ];
+
+    #[inline]
+    fn apply(&self, mut out: [f32; 3], weight: f32) -> [f32; 3] {
+        if weight <= 1e-4 {
+            return out;
+        }
+        if self.k != 0.0 {
+            // 乘性上色：纯黑仍是纯黑，不会把暗部的 8bit 噪声直接抬成蓝斑/色块。
+            let k = self.k * weight;
+            out = [
+                (out[0] * (1.0 + self.dir[0] * k).max(0.0)).clamp(0.0, 1.0),
+                (out[1] * (1.0 + self.dir[1] * k).max(0.0)).clamp(0.0, 1.0),
+                (out[2] * (1.0 + self.dir[2] * k).max(0.0)).clamp(0.0, 1.0),
+            ];
+        }
+        if self.lum != 0.0 {
+            let d = self.lum * weight;
+            out = [
+                (out[0] + d).clamp(0.0, 1.0),
+                (out[1] + d).clamp(0.0, 1.0),
+                (out[2] + d).clamp(0.0, 1.0),
+            ];
+        }
+        out
     }
-    out
+}
+
+/// 分级权重的预计算表：色轮方向、三区边界都只跟参数有关，逐帧构建一次。
+///
+/// 原实现每个像素都要为 3–4 个色轮算一次 `hsl_to_rgb`，1080p 一帧要二十多毫秒。
+pub struct GradingTable {
+    identity: bool,
+    lo: f32,
+    hi: f32,
+    soft: f32,
+    shadows: Option<WheelPrep>,
+    midtones: Option<WheelPrep>,
+    highlights: Option<WheelPrep>,
+    global: Option<WheelPrep>,
+}
+
+impl GradingTable {
+    pub fn new(g: &ColorGrading) -> Self {
+        let shift = (g.balance / 100.0) * 0.18;
+        let soft = 0.18 + (g.blending / 100.0) * 0.32;
+        Self {
+            identity: g.is_identity(),
+            lo: 0.33 + shift,
+            hi: 0.66 + shift,
+            soft,
+            shadows: WheelPrep::new(&g.shadows),
+            midtones: WheelPrep::new(&g.midtones),
+            highlights: WheelPrep::new(&g.highlights),
+            global: WheelPrep::new(&g.global),
+        }
+    }
+
+    #[inline]
+    pub fn apply(&self, e: [f32; 3]) -> [f32; 3] {
+        if self.identity {
+            return e;
+        }
+        let l = luma(e).clamp(0.0, 1.0);
+        let w_sh = 1.0 - smoothstep(self.lo - self.soft, self.lo + self.soft, l);
+        let w_hi = smoothstep(self.hi - self.soft, self.hi + self.soft, l);
+        let w_mid = (1.0 - w_sh - w_hi).clamp(0.0, 1.0);
+
+        let mut out = e;
+        if let Some(w) = &self.shadows {
+            out = w.apply(out, w_sh);
+        }
+        if let Some(w) = &self.midtones {
+            out = w.apply(out, w_mid);
+        }
+        if let Some(w) = &self.highlights {
+            out = w.apply(out, w_hi);
+        }
+        if let Some(w) = &self.global {
+            out = w.apply(out, 1.0);
+        }
+        out
+    }
 }
 
 /// 局部调整的逐像素部分（不含空间类：纹理 / 清晰度 / 去朦胧由 spatial 处理）。

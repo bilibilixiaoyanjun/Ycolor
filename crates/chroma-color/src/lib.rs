@@ -28,7 +28,7 @@ pub use image::{Image, Transfer};
 pub use lut::Lut;
 pub use ocio::{ColorPipeline, ColorSettings};
 pub use params::*;
-pub use pipeline::{apply, apply_at};
+pub use pipeline::{apply, apply_at, apply_at_quality, Quality};
 
 /// 版本号写进工程/预设文件，方便以后做迁移。
 pub const FORMAT_VERSION: u32 = 1;

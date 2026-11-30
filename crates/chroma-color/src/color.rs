@@ -2,6 +2,41 @@
 
 pub const EPS: f32 = 1e-6;
 
+/// sRGB 传递函数查表分辨率。4096 项 + 线性插值，8bit 输出误差小于半个码值。
+const SRGB_LUT_N: usize = 4096;
+
+fn srgb_decode_table() -> &'static [f32; SRGB_LUT_N] {
+    static TABLE: std::sync::OnceLock<[f32; SRGB_LUT_N]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0.0f32; SRGB_LUT_N];
+        for (i, v) in table.iter_mut().enumerate() {
+            let c = i as f32 / (SRGB_LUT_N - 1) as f32;
+            *v = if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        table
+    })
+}
+
+fn srgb_encode_table() -> &'static [f32; SRGB_LUT_N] {
+    static TABLE: std::sync::OnceLock<[f32; SRGB_LUT_N]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0.0f32; SRGB_LUT_N];
+        for (i, v) in table.iter_mut().enumerate() {
+            let c = i as f32 / (SRGB_LUT_N - 1) as f32;
+            *v = if c <= 0.003_130_8 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+        }
+        table
+    })
+}
+
 /// Rec.709 亮度权重。
 pub const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -11,24 +46,37 @@ pub fn luma(rgb: [f32; 3]) -> f32 {
 }
 
 /// sRGB 解码：8bit 编码值 → 线性光。
+///
+/// 热路径用查表 + 线性插值替代 `powf`：1080p 一帧要调用几百万次，
+/// powf 是整个 CPU 调色管线最大的单项开销。
 #[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+    if c <= 0.0 {
+        return c / 12.92;
     }
+    if c >= 1.0 {
+        // 超白（HDR/线性外推）仍走精确公式，正常画面不会进这里。
+        return ((c + 0.055) / 1.055).powf(2.4);
+    }
+    let table = srgb_decode_table();
+    let x = c * (SRGB_LUT_N - 1) as f32;
+    let i = x as usize;
+    let f = x - i as f32;
+    table[i] + (table[i + 1] - table[i]) * f
 }
 
 /// sRGB 编码：线性光 → 显示值。
 #[inline]
 pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.max(0.0);
-    if c <= 0.003_130_8 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+    if c >= 1.0 {
+        return 1.055 * c.powf(1.0 / 2.4) - 0.055;
     }
+    let table = srgb_encode_table();
+    let x = c * (SRGB_LUT_N - 1) as f32;
+    let i = x as usize;
+    let f = x - i as f32;
+    table[i] + (table[i + 1] - table[i]) * f
 }
 
 /// BT.709 编码（视频素材常见）。
@@ -80,9 +128,9 @@ pub fn planckian_xy(kelvin: f32) -> [f32; 2] {
         -3.025_846_9e9 / t3 + 2.107_037_9e6 / t2 + 0.222_634_7e3 / t + 0.240_390
     };
     let y = if t <= 2222.0 {
-        -1.106_381_4 * x * x * x - 1.348_110_2 * x * x + 3.432_739_4 * x - 0.030_118
+        -1.106_381_4 * x * x * x - 1.348_110_2 * x * x + 2.185_558_3 * x - 0.202_196_8
     } else if t <= 4000.0 {
-        -0.954_947_6 * x * x * x - 1.374_185_9 * x * x + 2.419_789_6 * x - 0.010_468
+        -0.954_947_6 * x * x * x - 1.374_185_9 * x * x + 2.091_370_2 * x - 0.167_488_7
     } else {
         3.081_758_0 * x * x * x - 5.873_386_7 * x * x + 3.751_129_6 * x - 0.370_014
     };
@@ -90,8 +138,7 @@ pub fn planckian_xy(kelvin: f32) -> [f32; 2] {
 }
 
 /// 给定色温的线性 sRGB 白点（Y 归一化到 1）。
-pub fn white_rgb(kelvin: f32, tint: f32) -> [f32; 3] {
-    let [x, y] = planckian_xy(kelvin);
+pub fn white_rgb(kelvin: f32, tint: f32) -> [f32; 3] {    let [x, y] = planckian_xy(kelvin);
     // tint 沿普朗克轨迹法线偏移：正值偏品红（减少绿）。
     let t = (tint / 150.0).clamp(-1.0, 1.0);
     let dy = -0.06 * t;
@@ -195,4 +242,59 @@ fn hue_to_rgb(p: f32, q: f32, t: f32) -> f32 {
 pub fn hue_dist(a: f32, b: f32) -> f32 {
     let d = (a - b).rem_euclid(1.0);
     d.min(1.0 - d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exact_decode(c: f32) -> f32 {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn exact_encode(c: f32) -> f32 {
+        let c = c.max(0.0);
+        if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    #[test]
+    fn srgb_luts_match_exact_curve() {
+        for i in 0..=10_000 {
+            let c = i as f32 / 10_000.0;
+            let d = (srgb_to_linear(c) - exact_decode(c)).abs();
+            assert!(d < 3.0e-4, "decode {c}: {d}");
+            let e = (linear_to_srgb(c) - exact_encode(c)).abs();
+            assert!(e < 5.0e-4, "encode {c}: {e}");
+        }
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-6);
+        assert!((linear_to_srgb(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn planckian_xy_is_continuous() {
+        // 2222K / 4000K 是分段拟合的接缝：跨段必须连续，
+        // 否则白平衡滑过 4000K 时白点会整体跳变（画面突然偏蓝）。
+        for k in [2221.0f32, 2222.0, 3999.0, 4000.0] {
+            let a = planckian_xy(k);
+            let b = planckian_xy(k + 0.5);
+            assert!(
+                (a[0] - b[0]).abs() < 2e-3 && (a[1] - b[1]).abs() < 2e-3,
+                "{k}K 处白点跳变：{a:?} ↔ {b:?}"
+            );
+        }
+        // 全温段的 y 都应落在普朗克轨迹的合理区间内。
+        for k in (1700..=20000).step_by(50) {
+            let y = planckian_xy(k as f32)[1];
+            assert!((0.2..0.55).contains(&y), "{k}K: y={y}");
+        }
+    }
 }

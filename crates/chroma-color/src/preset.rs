@@ -18,7 +18,7 @@ pub fn to_xmp(p: &GradeParams, name: &str) -> String {
 
     let mut s = String::new();
     s.push_str("<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
-    s.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Chroma\">\n");
+    s.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Ycolor\">\n");
     s.push_str(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
     s.push_str("  <rdf:Description rdf:about=\"\"\n");
     s.push_str("    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n");

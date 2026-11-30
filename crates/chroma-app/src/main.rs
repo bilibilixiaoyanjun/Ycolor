@@ -18,6 +18,7 @@ use chroma_color::mask::Mask;
 use chroma_color::ocio;
 use chroma_color::{ColorPipeline, ColorSettings, GradeParams, Image, LocalAdjustment};
 use chroma_gpu::Gpu;
+use chroma_media::project::{MediaKind, TrackKind};
 use chroma_media::{Clip, Project};
 use raw_window_handle::HasWindowHandle;
 
@@ -26,17 +27,28 @@ use store::SavedPreset;
 
 /// 图片预览的长边上限。
 const IMAGE_PREVIEW_MAX: u32 = 1024;
-/// 视频预览的长边上限（播放与暂停共用）。1080p 素材按 1280 预览，
-/// 观感接近原片；调色走 GPU 快路径时开销仍然很低。
-const VIDEO_PREVIEW_MAX: u32 = 1280;
+/// 视频预览的长边下限：1080p 素材在普通窗口下按 1280 预览，观感接近原片。
+const VIDEO_PREVIEW_MIN: u32 = 1280;
+/// 视频预览的长边上限：高 DPI / 放大窗口时最多按 1920 解码。
+/// 再高对肉眼收益很小，但解码、上传和显存开销增长很快。
+const VIDEO_PREVIEW_MAX: u32 = 1920;
+/// 内存缓存（拖动播放头 / 暂停取帧）的长边上限。
+/// 缓存要在内存里常驻整段帧，跟随窗口放大会成倍吃内存、拉低缓存帧率，
+/// 所以维持 1280；播放流仍按窗口自适应到 1920，观感提升落在真正看片的时候。
+const CACHE_PREVIEW_MAX: u32 = 1280;
 /// CPU 回退路径（有 LUT / 蒙版 / 几何）时的预览长边，避免逐帧调色拖垮播放。
 const VIDEO_PREVIEW_CPU_MAX: u32 = 720;
-/// 预览缓存的内存预算；分辨率固定，帧率按预算自动降低。
+/// 预览缓存的内存预算（单个片段）；分辨率随窗口自适应，帧率按预算自动降低。
 const MAX_PREVIEW_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
-/// 播放时的显示帧率上限：源不超过 60fps 就按源帧率播，更高的按 60fps 播。
+/// 播放时的显示帧率上限。
+///
+/// 播放帧率按「源帧率 × 变速倍率」算（时间轴上的有效运动帧率），
+/// 超过 60fps 的封顶到 60fps。
 const PLAY_MAX_FPS: f64 = 60.0;
 /// 时间轴每条轨道的高度（像素）。
 const TRACK_ROW_H: f32 = 44.0;
+/// 时间轴左侧轨道头的宽度：轨道名 + 静音/隐藏/锁定按钮。
+const TRACK_HEAD_W: f32 = 78.0;
 
 fn main() -> eframe::Result<()> {
     // 支持「把素材拖到 exe 上」或命令行传路径，启动后直接打开。
@@ -45,12 +57,16 @@ fn main() -> eframe::Result<()> {
         .map(PathBuf::from)
         .find(|p| p.is_file());
 
+    let mut viewport = eframe::egui::ViewportBuilder::default().with_inner_size([1240.0, 800.0]);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1240.0, 800.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
-        "Chroma 剪辑",
+        "Ycolor",
         options,
         Box::new(move |cc| {
             install_cjk_font(&cc.egui_ctx);
@@ -63,6 +79,18 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(ChromaApp::new(initial, wgpu_state)))
         }),
     )
+}
+
+/// 窗口/任务栏图标（`assets/ycolor.png`，由 `examples/make_icon.rs` 生成）。
+fn app_icon() -> Option<eframe::egui::IconData> {
+    let bytes = include_bytes!("../../../assets/ycolor.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// 让 Windows 原生标题栏跟随应用的深色风格（Win10 1809+ / Win11）。
@@ -195,8 +223,14 @@ struct PlayStream {
     shown_ts: Option<f64>,
     /// 下一帧到达时的素材时间。
     next_ts: f64,
+    /// 每输出一帧素材时间前进多少（= 速度 / 解码帧率）。
+    step: f64,
     /// 上次请求的播放时间，差值过大就当作拖动/跳转，重开解码流。
     last_req: f64,
+    /// 上次刷新这条流的墙钟时刻：用来区分「用户跳转」和「界面偶尔卡了一下」。
+    last_tick: std::time::Instant,
+    /// 连续落后播放头的起点；解码长期跟不上时用来自动降分辨率。
+    late_since: Option<std::time::Instant>,
     ended: bool,
 }
 
@@ -210,16 +244,81 @@ struct FfmpegAudio {
     ended: bool,
 }
 
+/// `atempo` 单次只支持 0.5–2.0，用多级串联覆盖 0.25–4.0。
+fn atempo_chain(speed: f64) -> String {
+    let mut left = speed.clamp(0.05, 8.0);
+    let mut parts: Vec<String> = Vec::new();
+    while left > 2.0 + 1e-6 {
+        parts.push("atempo=2.0".to_string());
+        left /= 2.0;
+    }
+    while left < 0.5 - 1e-6 {
+        parts.push("atempo=0.5".to_string());
+        left /= 0.5;
+    }
+    parts.push(format!("atempo={left:.6}"));
+    parts.join(",")
+}
+
+/// 音频淡入淡出参数（秒，相对本次解码流的起点）。
+#[derive(Clone, Copy, Default)]
+struct FadeSpec {
+    in_d: f64,
+    out_st: f64,
+    out_d: f64,
+}
+
+/// 按片段当前的淡入淡出设置，换算出本次解码流需要的淡入淡出参数。
+fn fade_spec_for(clip: &Clip, local: f64) -> FadeSpec {
+    let dur = clip.duration();
+    let local = local.clamp(0.0, dur);
+    let in_d = (clip.fade_in_s - local).max(0.0);
+    let out_start = (dur - clip.fade_out_s - local).max(0.0);
+    let out_d = (dur - local - out_start).max(0.0);
+    FadeSpec {
+        in_d,
+        out_st: out_start,
+        out_d,
+    }
+}
+
 impl FfmpegAudio {
-    /// 从素材 `start` 秒开始解码 `dur` 秒音频（只取音轨）。
-    fn open(path: &Path, start: f64, dur: f64) -> Result<Self, String> {
+    /// 从素材 `start` 秒开始解码 `dur` 秒（输出时长），并应用变速、音量与淡入淡出。
+    fn open(
+        path: &Path,
+        start: f64,
+        dur: f64,
+        speed: f64,
+        volume: f32,
+        fade: FadeSpec,
+    ) -> Result<Self, String> {
+        let speed = speed.clamp(0.05, 8.0);
         let mut cmd = std::process::Command::new(chroma_media::tool_path("ffmpeg"));
         cmd.args(["-v", "error", "-ss", &format!("{start:.3}")])
+            // 输入时长按源素材给：变速后输出正好覆盖 dur 秒。
+            .args(["-t", &format!("{:.3}", dur * speed)])
             .arg("-i")
-            .arg(path)
-            .args([
-                "-t",
-                &format!("{dur:.3}"),
+            .arg(path);
+        let mut af: Vec<String> = Vec::new();
+        if (speed - 1.0).abs() > 1e-3 {
+            af.push(atempo_chain(speed));
+        }
+        if (volume - 1.0).abs() > 1e-3 {
+            af.push(format!("volume={volume:.4}"));
+        }
+        if fade.in_d > 0.01 {
+            af.push(format!("afade=t=in:st=0:d={:.4}", fade.in_d));
+        }
+        if fade.out_d > 0.01 {
+            af.push(format!(
+                "afade=t=out:st={:.4}:d={:.4}",
+                fade.out_st, fade.out_d
+            ));
+        }
+        if !af.is_empty() {
+            cmd.args(["-af", &af.join(",")]);
+        }
+        cmd.args([
                 "-vn",
                 "-f",
                 "s16le",
@@ -352,7 +451,30 @@ enum PreviewKey {
     Held(usize),
 }
 
+/// 暂停后补一张「同时间点、完整分辨率」的帧。
+///
+/// 播放跟不上时会把播放流的分辨率降下来，暂停时留住的那一帧也就偏软。
+/// 这里在后台用 ffmpeg 重新取同一时间点的高清帧，到了直接换掉画面，
+/// 时间点完全一致，不会出现「暂停后画面往回跳」。
+struct SharpFrameJob {
+    index: usize,
+    /// 该帧在项目时间轴上的时间（秒）。
+    time: f64,
+    w: usize,
+    h: usize,
+    rx: Receiver<Option<Vec<u8>>>,
+}
+
 /// 命中测试：`pos` 落在哪条轨道的哪个片段上（同轨不重叠，直接按轨道找）。
+/// 轨道显示名：音频 A1、视频 V1。
+fn track_name(audio: bool, track: usize) -> String {
+    if audio {
+        format!("A{}", track + 1)
+    } else {
+        format!("V{}", track + 1)
+    }
+}
+
 fn hit_timeline_clip(
     clips: &[Clip],
     pos: eframe::egui::Pos2,
@@ -360,14 +482,23 @@ fn hit_timeline_clip(
     track_w: f32,
     total: f64,
     bottom: f32,
+    audio_rows: usize,
     rows: usize,
 ) -> Option<usize> {
     if pos.x < x0 {
         return None;
     }
     let row = (((bottom - pos.y) / TRACK_ROW_H).floor() as isize).clamp(0, rows as isize - 1) as usize;
+    // 时间轴下方是音频轨（A1/A2..），上方是视频轨（V1..）：把片段轨道号映射到实际显示行。
+    let audio_rows = audio_rows.min(rows);
     clips.iter().enumerate().find_map(|(i, c)| {
-        if c.track != row {
+        let display_row = if c.is_audio() {
+            c.track
+        } else {
+            audio_rows + c.track
+        }
+        .min(rows - 1);
+        if display_row != row {
             return None;
         }
         let left = x0 + (c.start_s / total).clamp(0.0, 1.0) as f32 * track_w;
@@ -487,6 +618,11 @@ const VIDEO_EXTS: &[&str] = &[
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp"];
 
+/// 独立音频轨可导入的音频格式。
+const AUDIO_EXTS: &[&str] = &[
+    "mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "opus", "wma", "aiff", "aif", "ac3",
+];
+
 const GRADING_TABS: [&str; 4] = ["阴影", "中间调", "高光", "全局"];
 
 const GRADING_KEYS: [&[(&str, &str)]; 4] = [
@@ -562,6 +698,96 @@ struct Hist {
     bins: [[f32; 64]; 3],
 }
 
+/// 预览里叠在下层轨道上的纹理。
+struct LowerLayerTex {
+    clip: usize,
+    texture: eframe::egui::TextureHandle,
+    w: usize,
+    h: usize,
+}
+
+/// 预览框四角缩放手柄。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomRight)
+    }
+}
+
+/// 正在拖动的预览缩放手柄。
+#[derive(Clone, Copy)]
+struct HandleDrag {
+    index: usize,
+    corner: Corner,
+    start_rect: eframe::egui::Rect,
+    canvas: eframe::egui::Rect,
+    start_scale: f64,
+}
+
+/// 按宽高比把一个矩形等比放进 `outer` 并居中。
+fn fit_rect(outer: eframe::egui::Rect, aspect: f32) -> eframe::egui::Rect {
+    let aspect = aspect.max(0.01);
+    let outer_aspect = outer.width().max(1.0) / outer.height().max(1.0);
+    let size = if outer_aspect > aspect {
+        eframe::egui::vec2(outer.height() * aspect, outer.height())
+    } else {
+        eframe::egui::vec2(outer.width(), outer.width() / aspect)
+    };
+    eframe::egui::Rect::from_center_size(outer.center(), size)
+}
+
+/// 最近邻缩小一帧 RGB8（下层预览用；小图足够，成本比逐帧高质量缩放低得多）。
+fn downscale_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let sy = y * sh / dh.max(1);
+        for x in 0..dw {
+            let sx = x * sw / dw.max(1);
+            let si = (sy * sw + sx) * 3;
+            let di = (y * dw + x) * 3;
+            if si + 2 < src.len() {
+                out[di..di + 3].copy_from_slice(&src[si..si + 3]);
+            }
+        }
+    }
+    out
+}
+
+/// 调色参数的轻量哈希：只用于判断下层预览是否需要重算。
+fn params_hash(params: &GradeParams) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(params)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 命中四个角附近的缩放手柄。
+fn corner_at(rect: eframe::egui::Rect, pos: eframe::egui::Pos2) -> Option<Corner> {
+    const HIT: f32 = 12.0;
+    [
+        (Corner::TopLeft, rect.left_top()),
+        (Corner::TopRight, rect.right_top()),
+        (Corner::BottomLeft, rect.left_bottom()),
+        (Corner::BottomRight, rect.right_bottom()),
+    ]
+    .into_iter()
+    .find(|(_, p)| (pos.x - p.x).abs() <= HIT && (pos.y - p.y).abs() <= HIT)
+    .map(|(corner, _)| corner)
+}
+
 struct ChromaApp {
     params: GradeParams,
     gpu: Option<Gpu>,
@@ -583,8 +809,30 @@ struct ChromaApp {
     /// 待解码任务：(片段下标, 入点, 出点)，范围可大于片段本身。
     pending_decode: Vec<(usize, f64, f64)>,
     selected: Option<usize>,
+    /// 复制/剪切暂存的片段（粘贴时重新分配 id 与起点）。
+    clipboard: Option<Clip>,
     /// 正在拖动的时间轴片段（按下时的抓取偏移）。
     timeline_drag: Option<TimelineDrag>,
+    /// 展开所有空视频轨：默认紧凑显示（只占用到的轨道），拖动片段时自动展开，
+    /// 也可以手动点开，方便把片段移到别的轨道。
+    show_empty_tracks: bool,
+    /// 时间轴面板的 id 代数：行数一变就换 id，让面板回到「刚好放下轨道」的高度
+    /// （或用户自己拖出来的高度），不会留下多余的空白。
+    timeline_panel_gen: u32,
+    /// 上一次的时间轴行数：行数变化时重置面板高度。
+    timeline_prev_rows: usize,
+    /// 用户手动拖出来的时间轴高度（没拖过就是 None，始终按内容自适应）。
+    timeline_user_h: Option<f32>,
+    /// 这一次按下是否落在面板上边缘（用来区分「调高度」和「点工具栏」）。
+    timeline_edge_drag: bool,
+    /// 上一帧时间轴面板的高度，松手时记成用户高度。
+    timeline_last_h: f32,
+    /// 上一帧轨道区的底边（屏幕坐标）：判断拖动时指针有没有托到轨道上方。
+    timeline_bottom: f32,
+    /// 这次拖动里空轨是否已经展开：往上托过才展开，松手复位。
+    drag_expand: bool,
+    /// 拖动开始时显示的视频轨数：拖动期间行数不变，避免时间轴忽高忽低。
+    drag_base_rows: usize,
     playhead: f64,
     playing: bool,
     /// 播放时的时间基准：(起播时刻, 起播时的播放头)。
@@ -596,8 +844,18 @@ struct ChromaApp {
     /// 起播/重开流后等首帧：为真时播放头先不动，避免画面一起步就落后。
     play_wait_frame: bool,
     play_wait_t0: Option<std::time::Instant>,
+    /// 本次播放开始的时刻：起播前两秒的掉帧多半是纹理/管线热身，不能据此降级。
+    play_started: Option<std::time::Instant>,
     video_tex: Option<eframe::egui::TextureHandle>,
     video_tex_key: Option<PreviewKey>,
+    /// 叠在最上层之下的其它视频轨预览纹理（按轨道从下到上排列）。
+    preview_layers: Vec<LowerLayerTex>,
+    /// 下层纹理上次刷新的时刻，播放时限制在约 8fps，避免每帧重算多层调色。
+    last_layers_refresh: std::time::Instant,
+    /// 下层纹理的内容键（播放帧 + 片段/参数哈希），没变化就不重复调色。
+    preview_layers_key: Option<(i64, u64)>,
+    /// 正在拖动的预览缩放手柄。
+    preview_drag: Option<HandleDrag>,
     /// 与 egui 共用的 wgpu 状态（有它才能把调色纹理直接交给 egui 采样）。
     wgpu_state: Option<eframe::egui_wgpu::RenderState>,
     /// 快速路径的预览纹理：egui 的纹理 id + 像素尺寸（尺寸变化时重新注册）。
@@ -611,10 +869,28 @@ struct ChromaApp {
     last_frame_time: Option<f64>,
     /// 播放时上屏的最后一帧，暂停后先复用，避免按低帧率缓存取帧导致画面回跳。
     held_frame: Option<HeldFrame>,
-    /// 硬解是否可用；某次硬解失败后置 false，后续直接走软解。
-    hw_decode_ok: Arc<AtomicBool>,
     /// 正在拖时间轴，期间不重开解码流。
     scrubbing: bool,
+    /// 播放渲染持续掉帧时自动下调的播放分辨率系数（1.0 为不降级）。
+    /// 只影响播放流，缓存/暂停取帧仍按完整分辨率。
+    playback_scale: f32,
+    /// 这次降级是否由 GPU（界面掉帧）引起：空间类效果关掉后要恢复完整分辨率。
+    playback_scale_gpu: bool,
+    /// 播放时界面帧时间的滑动平均（秒）。单帧尖峰不算卡，持续掉帧才算。
+    ui_dt_avg: f32,
+    /// 播放性能采样（每秒写一行到 %TEMP%\chroma_perf.log）。
+    /// 性能日志开关：设置环境变量 `CHROMA_PERF=1` 后，播放时每秒往
+    /// `%TEMP%\chroma_perf.log` 追加一行帧率与分段耗时，平时不写文件。
+    perf_log: bool,
+    perf_last: std::time::Instant,
+    perf_frames: u32,
+    perf_present_ms: f64,
+    perf_decode_ms: f64,
+    perf_render_ms: f64,
+    perf_rgb_ms: f64,
+    perf_upload_ms: f64,
+    /// 暂停后在后台补的高清帧（播放降过分辨率时才有）。
+    sharp_frame: Option<SharpFrameJob>,
 
     // 预览音频
     /// 音频输出流（保持存活，否则声音会断）。
@@ -631,6 +907,12 @@ struct ChromaApp {
     audio_started: Option<std::time::Instant>,
     /// 预览音量（0–1）。
     audio_volume: f32,
+    /// 独立音频轨（A1/A2）正在播放的音频：片段下标 + 播放器。
+    audio_extra: Vec<(usize, rodio::Sink)>,
+    /// 独立音频轨正在后台启动的解码。
+    pending_extra: Vec<(usize, Receiver<Result<FfmpegAudio, String>>)>,
+    /// 独立音频轨上次对齐的播放头，用来判断是否发生了跳转。
+    extra_audio_pos: f64,
 
     // 导出
     export_rx: Option<Receiver<ExportMsg>>,
@@ -665,6 +947,9 @@ struct ChromaApp {
     zoom: f32,
     /// 缩放后的平移量（像素）。
     pan: eframe::egui::Vec2,
+    /// 播放器画面区域上一帧的实际像素尺寸（逻辑点 × 缩放系数）。
+    /// 预览解码的长边跟着它走：大窗口 / 高 DPI 下不会因为固定 1280 而发虚。
+    preview_area_px: eframe::egui::Vec2,
     hist: Option<Hist>,
     styled: bool,
 
@@ -756,22 +1041,48 @@ impl ChromaApp {
             decode_cancel: Arc::new(AtomicBool::new(false)),
             pending_decode: Vec::new(),
             selected: None,
+            clipboard: None,
             timeline_drag: None,
+            show_empty_tracks: false,
+            timeline_panel_gen: 0,
+            timeline_prev_rows: 0,
+            timeline_user_h: None,
+            timeline_edge_drag: false,
+            timeline_last_h: 0.0,
+            timeline_bottom: 0.0,
+            drag_expand: false,
+            drag_base_rows: 0,
             playhead: 0.0,
             playing: false,
             play_clock: None,
             play_wait_frame: false,
             play_wait_t0: None,
+            play_started: None,
             video_tex: None,
             video_tex_key: None,
+            preview_layers: Vec::new(),
+            last_layers_refresh: std::time::Instant::now(),
+            preview_layers_key: None,
+            preview_drag: None,
             wgpu_state: wgpu_state.clone(),
             video_native: None,
             play_stream: None,
             pending_stream: None,
             last_frame_time: None,
             held_frame: None,
-            hw_decode_ok: Arc::new(AtomicBool::new(true)),
             scrubbing: false,
+            playback_scale: 1.0,
+            playback_scale_gpu: false,
+            ui_dt_avg: 0.0,
+            perf_log: std::env::var_os("CHROMA_PERF").is_some(),
+            perf_last: std::time::Instant::now(),
+            perf_frames: 0,
+            perf_present_ms: 0.0,
+            perf_decode_ms: 0.0,
+            perf_render_ms: 0.0,
+            perf_rgb_ms: 0.0,
+            perf_upload_ms: 0.0,
+            sharp_frame: None,
             audio_out: None,
             audio_handle: None,
             audio_sink: None,
@@ -780,6 +1091,9 @@ impl ChromaApp {
             audio_pos: 0.0,
             audio_started: None,
             audio_volume: 1.0,
+            audio_extra: Vec::new(),
+            pending_extra: Vec::new(),
+            extra_audio_pos: 0.0,
             export_rx: None,
             export_progress: 0.0,
             export_text: String::new(),
@@ -801,6 +1115,8 @@ impl ChromaApp {
             page_seen: ToolPage::Light,
             zoom: 1.0,
             pan: eframe::egui::Vec2::ZERO,
+            // 首帧还没量到播放器尺寸，先按 1080p 素材的 1280 预览起步。
+            preview_area_px: eframe::egui::vec2(1280.0, 720.0),
             hist: None,
             styled: false,
             status,
@@ -912,6 +1228,28 @@ impl ChromaApp {
             self.menu = None;
             self.export_open = false;
         }
+        // 片段复制/剪切/粘贴/复制一份：与剪映的 Ctrl+C/X/V/D 一致。
+        let (copy, cut, paste, duplicate) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            (
+                ctrl && i.key_pressed(egui::Key::C),
+                ctrl && i.key_pressed(egui::Key::X),
+                ctrl && i.key_pressed(egui::Key::V),
+                ctrl && i.key_pressed(egui::Key::D),
+            )
+        });
+        if copy {
+            self.copy_selected();
+        }
+        if cut {
+            self.cut_selected();
+        }
+        if paste {
+            self.paste_clip();
+        }
+        if duplicate {
+            self.duplicate_selected();
+        }
     }
 
     // ---------- 图片 ----------
@@ -977,6 +1315,9 @@ impl ChromaApp {
         self.play_stream = None;
         self.pending_stream = None;
         self.last_frame_time = None;
+        self.playback_scale = 1.0;
+        self.playback_scale_gpu = false;
+        self.ui_dt_avg = 0.0;
         self.stop_audio();
         self.clear_video_preview();
         self.hist = None;
@@ -1053,9 +1394,11 @@ impl ChromaApp {
         }
         let mut all: Vec<&str> = VIDEO_EXTS.to_vec();
         all.extend_from_slice(IMAGE_EXTS);
+        all.extend_from_slice(AUDIO_EXTS);
         let Some(paths) = rfd::FileDialog::new()
             .add_filter("所有支持的媒体", &all)
             .add_filter("视频", VIDEO_EXTS)
+            .add_filter("音频", AUDIO_EXTS)
             .add_filter("图片", IMAGE_EXTS)
             .pick_files()
         else {
@@ -1091,10 +1434,27 @@ impl ChromaApp {
         for path in paths {
             match chroma_media::probe(&path) {
                 Ok(info) if info.duration > 0.05 => {
+                    let ext = path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    // 纯音频文件（或没有视频流）落到 A1 轨，不参与画面合成。
+                    let kind = if AUDIO_EXTS.contains(&ext.as_str())
+                        || info.width == 0
+                        || info.height == 0
+                    {
+                        chroma_media::project::MediaKind::Audio
+                    } else {
+                        chroma_media::project::MediaKind::Video
+                    };
+                    let src_fps = info.fps.clamp(1.0, 240.0);
+                    // 出点吸附到素材帧，分割/导出都按整帧对齐。
+                    let out_s = chroma_media::project::snap_to_frame(info.duration, src_fps)
+                        .clamp(0.05, info.duration.max(0.05));
                     let clip = Clip {
                         path: path.to_string_lossy().to_string(),
                         in_s: 0.0,
-                        out_s: info.duration,
+                        out_s,
                         src_duration: info.duration,
                         width: info.width,
                         height: info.height,
@@ -1102,6 +1462,8 @@ impl ChromaApp {
                         has_audio: info.has_audio,
                         track: 0,
                         start_s: 0.0,
+                        kind,
+                        ..Default::default()
                     };
                     added.push(clip);
                 }
@@ -1114,8 +1476,13 @@ impl ChromaApp {
             return;
         }
 
+        // 新片段分配稳定 id，后续复制/分割/撤销都靠它识别。
+        for clip in &mut added {
+            clip.id = self.project.alloc_clip_id();
+        }
+
         if self.project.clips.is_empty() {
-            if let Some(first) = added.first() {
+            if let Some(first) = added.iter().find(|c| c.is_video() && c.width > 0) {
                 self.project.width = (first.width & !1).max(16);
                 self.project.height = (first.height & !1).max(16);
                 self.project.fps = first.fps.clamp(1.0, 240.0);
@@ -1129,23 +1496,40 @@ impl ChromaApp {
 
         let first_new = self.project.clips.len();
         let count = added.len();
+        // 空工程导入第一批素材是这个工程的起点，不该被撤销成空时间轴：
+        // 否则刚导入就按 Ctrl+Z（或连续撤销）会把预览清成黑屏。
+        let was_empty = self.project.clips.is_empty();
         for clip in &added {
             if !self.media.contains(&clip.path) {
                 self.media.push(clip.path.clone());
             }
         }
-        // 新片段依次接在当前 V1 末尾，保持「导入即顺序拼接」的老手感。
-        let mut cursor = self
+        // 视频接在 V1 末尾、音频接在 A1 末尾，两类轨道互不干扰。
+        let mut video_cursor = self
             .project
             .clips
             .iter()
-            .filter(|c| c.track == 0)
+            .filter(|c| c.is_video() && c.track == 0)
             .map(|c| c.end_s())
             .fold(0.0f64, f64::max);
+        let mut audio_cursor = self
+            .project
+            .clips
+            .iter()
+            .filter(|c| c.is_audio() && c.track == 0)
+            .map(|c| c.end_s())
+            .fold(0.0f64, f64::max);
+        let fps = self.project.fps.clamp(1.0, 240.0);
         for clip in &mut added {
             clip.track = 0;
-            clip.start_s = cursor;
-            cursor += clip.duration();
+            // 片段起点吸附到项目帧，长工程顺序拼接不会累计漂移。
+            if clip.is_audio() {
+                clip.start_s = chroma_media::project::snap_to_frame(audio_cursor, fps);
+                audio_cursor = clip.end_s();
+            } else {
+                clip.start_s = chroma_media::project::snap_to_frame(video_cursor, fps);
+                video_cursor = clip.end_s();
+            }
         }
         self.project.clips.extend(added);
         self.caches.resize(self.project.clips.len(), None);
@@ -1155,8 +1539,14 @@ impl ChromaApp {
         self.video_tex_key = None;
         self.reset_view();
 
-        let indices: Vec<usize> = (first_new..first_new + count).collect();
+        let indices: Vec<usize> = (first_new..first_new + count)
+            .filter(|i| self.project.clips[*i].is_video())
+            .collect();
         self.start_decode(ctx, indices);
+        if was_empty {
+            // 导入完成后把当前状态设为撤销基线，第一次 Ctrl+Z 不会清空工程。
+            self.reset_undo();
+        }
         self.autosave();
 
         let mut msg = format!("已导入 {count} 个片段");
@@ -1187,23 +1577,100 @@ impl ChromaApp {
             && self.params.color.is_identity()
             && (self.params.lut.is_identity() || self.lut.is_some())
             && chroma_gpu::locals_supported(&self.params)
-            // 锐化/降噪还没上 GPU，有值时必须回退 CPU 管线。
-            && chroma_gpu::detail_supported(&self.params)
     }
 
+    /// 播放能不能整帧交给 GPU：几何、蒙版、胶片 LUT、锐化/降噪都在 GPU 支持范围内，
+    /// 显示端保持默认（不需要 Tone Mapping），输入色彩空间能等价成
+    /// 「sRGB 编码 + 3×3 矩阵」（默认 sRGB、Display P3 这类编码空间都算）。
+    fn gpu_playback_ok(&self) -> bool {
+        if !self.use_gpu
+            || !self.params.geometry.is_identity()
+            || !chroma_gpu::locals_supported(&self.params)
+            || !self.params.color.display_is_identity()
+        {
+            return false;
+        }
+        if !self.params.lut.is_identity() && self.lut.is_none() {
+            return false;
+        }
+        // 默认 sRGB 输入返回单位矩阵，不必再跑 OCIO 探测。
+        chroma_color::ocio::input_matrix(&self.params.color).is_some()
+    }
+
+    /// 预览解码的长边：跟随播放器画面实际显示的物理像素，
+    /// 只往 64 的整数倍取整（窗口边缘拖动几个像素不必重建缓存/解码流）。
+    ///
+    /// 以前固定 1280，在高 DPI 屏或放大窗口里会把 1280 的画面再放大 1.5–2 倍，
+    /// 看起来就是「预览糊」。现在大窗口最多解到 1920，小窗口仍保持 1280；
+    /// CPU 回退路径逐帧调色吃不消更高分辨率，维持 720。
     fn preview_long_edge(&self) -> u32 {
-        if self.fast_preview_ok() {
-            VIDEO_PREVIEW_MAX
+        if !self.fast_preview_ok() {
+            return VIDEO_PREVIEW_CPU_MAX;
+        }
+        self.adaptive_long_edge()
+    }
+
+    /// 按窗口里播放器画面的物理像素算长边，64 对齐。
+    fn adaptive_long_edge(&self) -> u32 {
+        let shown = self.preview_area_px.x.max(self.preview_area_px.y);
+        // 留 10% 余量：egui 采样和窗口轻微缩放都不至于立刻发虚。
+        let want = (shown * 1.1).ceil().max(1.0) as u32;
+        let quantized = ((want + 63) / 64) * 64;
+        quantized.clamp(VIDEO_PREVIEW_MIN, VIDEO_PREVIEW_MAX)
+    }
+
+    /// 播放流的长边。
+    ///
+    /// GPU 播放路径（含 OCIO 输入矩阵）处理一帧只要几毫秒，可以按窗口分辨率播；
+    /// 只有必须逐帧走 CPU 调色的工程才压到 720，再由 `playback_scale` 继续下调。
+    /// 空间类/细节类效果即使在 GPU 上也要几十毫秒（核显 1080p 去朦胧约 54ms），
+    /// 播放时先把长边压到 1280，避免开头几秒明显掉帧；暂停取帧仍是完整分辨率。
+    fn stream_long_edge(&self) -> u32 {
+        let heavy = self.heavy_effects();
+        let full = if self.fast_preview_ok() || self.gpu_playback_ok() {
+            let edge = self.adaptive_long_edge();
+            if heavy {
+                // 核显上 1080p 去朦胧一帧要 50ms 以上，播放先按 960 播。
+                edge.min(960)
+            } else {
+                edge
+            }
         } else {
             VIDEO_PREVIEW_CPU_MAX
+        };
+        if self.playback_scale >= 0.999 {
+            return full;
         }
+        let want = (full as f32 * self.playback_scale).ceil().max(1.0) as u32;
+        let quantized = ((want + 63) / 64) * 64;
+        // CPU 回退路径（蒙版/锐化/OCIO）本来就只有 720，必须允许继续降到 360；
+        // GPU 上开着空间类/细节类时同理：720 一帧仍要 20ms 以上，
+        // 不给继续降的余地就永远卡在 30fps 以下。
+        let floor = if full <= VIDEO_PREVIEW_CPU_MAX || heavy {
+            360
+        } else {
+            720
+        };
+        quantized.clamp(floor, VIDEO_PREVIEW_MAX)
+    }
+
+    /// 是否启用了在 GPU 上也偏贵的空间类/细节类效果。
+    fn heavy_effects(&self) -> bool {
+        self.params.basic.texture != 0.0
+            || self.params.basic.clarity != 0.0
+            || self.params.basic.dehaze != 0.0
+            || self.params.detail.sharpen_amount > 0.0
+            || self.params.detail.noise_luminance > 0.0
+            || self.params.detail.noise_color > 0.0
     }
 
     /// 为一个片段算出预览缓存的尺寸与帧率。
     fn preview_geometry(&self, clip: &Clip) -> ((u32, u32), f64) {
-        let size = chroma_media::preview_size(clip.width, clip.height, self.preview_long_edge());
+        // 缓存分辨率不跟着大窗口无限涨：它常驻内存，优先保证帧率和内存占用。
+        let longest = self.preview_long_edge().min(CACHE_PREVIEW_MAX);
+        let size = chroma_media::preview_size(clip.width, clip.height, longest);
         let dur = clip.duration().max(0.01);
-        // 分辨率固定，帧率按内存预算降低：宁可变粗也不能把内存吃满。
+        // 分辨率随窗口自适应，帧率按内存预算降低：宁可变粗也不能把内存吃满。
         let frame_bytes = (size.0 as f64 * size.1 as f64 * 3.0).max(1.0);
         let by_bytes = (MAX_PREVIEW_BYTES / (frame_bytes * dur)).clamp(2.0, 24.0);
         let fps = clip.fps.clamp(5.0, 24.0).min(by_bytes).max(2.0);
@@ -1222,7 +1689,7 @@ impl ChromaApp {
     /// 按 (片段下标, 入点, 出点) 排解码；范围可以比片段本身大，
     /// 这样分割时一次解码就能同时喂饱两段。
     fn start_decode_jobs(&mut self, ctx: &eframe::egui::Context, jobs: Vec<(usize, f64, f64)>) {
-        let prepared: Vec<(String, f64, f64, (u32, u32), f64)> = jobs
+        let prepared: Vec<(String, f64, f64, (u32, u32), (u32, u32), f64)> = jobs
             .iter()
             .filter_map(|&(i, in_s, out_s)| {
                 let clip = self.project.clips.get(i)?;
@@ -1230,7 +1697,14 @@ impl ChromaApp {
                 range.in_s = in_s;
                 range.out_s = out_s;
                 let (size, fps) = self.preview_geometry(&range);
-                Some((clip.path.clone(), in_s.max(0.0), out_s, size, fps))
+                Some((
+                    clip.path.clone(),
+                    in_s.max(0.0),
+                    out_s,
+                    size,
+                    (clip.width, clip.height),
+                    fps,
+                ))
             })
             .collect();
         if prepared.is_empty() {
@@ -1254,7 +1728,7 @@ impl ChromaApp {
         self.decode_cancel = cancel.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            for (path, in_s, out_s, size, fps) in prepared {
+            for (path, in_s, out_s, size, source, fps) in prepared {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1269,6 +1743,7 @@ impl ChromaApp {
                     in_s,
                     out_s,
                     size,
+                    source,
                     fps,
                     &cancel,
                     |p| {
@@ -1322,7 +1797,10 @@ impl ChromaApp {
             }
             if !self.pending_decode.iter().any(|(j, ..)| *j == i) {
                 if let Some(c) = self.project.clips.get(i) {
-                    self.pending_decode.push((i, c.in_s, c.out_s));
+                    // 纯音频片段没有画面可解，跳过缓存解码。
+                    if c.is_video() {
+                        self.pending_decode.push((i, c.in_s, c.out_s));
+                    }
                 }
             }
         }
@@ -1420,7 +1898,25 @@ impl ChromaApp {
             }
         }
         self.video_tex_key = None;
-        self.pending_stream = None;
+        // 预起流指向的片段下标整体后移一位即可，不要整条丢掉：
+        // 一次 ffmpeg 冷启动要 0.4s 以上，丢掉它下一个切点就会明显顿一下。
+        if let Some(p) = self.pending_stream.as_mut() {
+            if p.clip >= new_index {
+                p.clip += 1;
+            }
+        }
+        if let Some(s) = self.play_stream.as_mut() {
+            if s.clip >= new_index {
+                s.clip += 1;
+            }
+        }
+        if let Some(h) = self.held_frame.as_mut() {
+            if h.index >= new_index {
+                h.index += 1;
+            }
+        }
+        // 高清帧任务绑定的是旧下标，直接作废（暂停时会按新画面重新补）。
+        self.sharp_frame = None;
         self.selected = Some(left);
         if cache.is_none() {
             // 还没有缓存（多半仍在解码）：按两段合起来的范围补一次解码。
@@ -1432,7 +1928,10 @@ impl ChromaApp {
                 .map(|c| c.in_s)
                 .unwrap_or(0.0);
             if let Some(out_s) = self.project.clips.get(new_index).map(|c| c.out_s) {
-                self.pending_decode.push((left, left_in, out_s));
+                // 只有视频片段才需要重建帧缓存，音频片段直接跳过。
+                if self.project.clips.get(left).map(|c| c.is_video()).unwrap_or(false) {
+                    self.pending_decode.push((left, left_in, out_s));
+                }
             }
         }
         self.status = format!("已在 {} 处分割", fmt_time(playhead));
@@ -1443,6 +1942,10 @@ impl ChromaApp {
             return;
         };
         if i >= self.project.clips.len() {
+            return;
+        }
+        if self.project.clip_locked(i) {
+            self.status = "轨道已锁定，先解锁再删除".to_string();
             return;
         }
         self.project.clips.remove(i);
@@ -1459,9 +1962,16 @@ impl ChromaApp {
         }
         // 保留当前纹理：清成黑屏反而多一次闪烁，下一帧会立刻重画。
         self.video_tex_key = None;
+        // 留下的是「上一帧画面」，不能让它落到已经换位的片段下标上。
+        match self.held_frame.as_mut() {
+            Some(h) if h.index == i => self.held_frame = None,
+            Some(h) if h.index > i => h.index -= 1,
+            _ => {}
+        }
         self.play_stream = None;
         self.pending_stream = None;
         self.last_frame_time = None;
+        self.sharp_frame = None;
         self.stop_audio();
         let total = self.project.total_duration();
         self.playhead = self.playhead.min(total);
@@ -1471,6 +1981,158 @@ impl ChromaApp {
             Some(i.min(self.project.clips.len() - 1))
         };
         self.status = "已删除片段".to_string();
+    }
+
+    /// 把一段复制出来的片段追加到工程末尾（下标不变，避免搬动播放流）。
+    fn append_clip(&mut self, mut clip: Clip, start: f64) -> usize {
+        clip.id = self.project.alloc_clip_id();
+        clip.start_s = chroma_media::project::snap_to_frame(
+            start.max(0.0),
+            self.project.fps,
+        );
+        clip.linked_group = None;
+        let index = self.project.clips.len();
+        let is_video = clip.is_video();
+        let (in_s, out_s) = (clip.in_s, clip.out_s);
+        self.project.clips.push(clip);
+        self.caches.push(None);
+        self.decode_progress.push(None);
+        if is_video {
+            self.pending_decode.push((index, in_s, out_s));
+        }
+        self.selected = Some(index);
+        self.dirty = true;
+        self.video_tex_key = None;
+        self.preview_layers_key = None;
+        self.held_frame = None;
+        self.sharp_frame = None;
+        self.reset_play_position();
+        index
+    }
+
+    /// 同类型同轨道上从 `start` 起找第一个不重叠的落点。
+    fn first_free_start(
+        &self,
+        kind: MediaKind,
+        track: usize,
+        start: f64,
+        dur: f64,
+    ) -> f64 {
+        let fps = self.project.fps.clamp(1.0, 240.0);
+        let mut start = chroma_media::project::snap_to_frame(start.max(0.0), fps);
+        let mut spans: Vec<(f64, f64)> = self
+            .project
+            .clips
+            .iter()
+            .filter(|c| c.kind == kind && c.track == track)
+            .map(|c| (c.start_s, c.end_s()))
+            .collect();
+        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (s, e) in spans {
+            if start < e - 1e-4 && start + dur > s + 1e-4 {
+                start = chroma_media::project::snap_to_frame(e, fps);
+            }
+        }
+        start
+    }
+
+    fn copy_selected(&mut self) {
+        let Some(i) = self.selected else {
+            return;
+        };
+        let Some(clip) = self.project.clips.get(i) else {
+            return;
+        };
+        self.clipboard = Some(clip.clone());
+        self.status = format!("已复制 {}", clip.display_name());
+    }
+
+    fn cut_selected(&mut self) {
+        let Some(i) = self.selected else {
+            return;
+        };
+        if self.project.clip_locked(i) {
+            self.status = "轨道已锁定，先解锁再剪切".to_string();
+            return;
+        }
+        self.copy_selected();
+        self.delete_selected();
+        self.status = "已剪切片段".to_string();
+    }
+
+    fn paste_clip(&mut self) {
+        let Some(src) = self.clipboard.clone() else {
+            self.status = "剪贴板为空".to_string();
+            return;
+        };
+        let dur = src.duration();
+        if dur <= 0.0 {
+            return;
+        }
+        let start = self.first_free_start(src.kind, src.track, self.playhead, dur);
+        let index = self.append_clip(src, start);
+        let name = self
+            .project
+            .clips
+            .get(index)
+            .map(|c| c.display_name())
+            .unwrap_or_default();
+        self.status = format!("已粘贴 {name} 到 {}", fmt_time(start));
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(i) = self.selected else {
+            return;
+        };
+        let Some(clip) = self.project.clips.get(i).cloned() else {
+            return;
+        };
+        let dur = clip.duration();
+        let kind = clip.kind;
+        let track = clip.track;
+        // 剪映的「复制一份」默认贴在原片段右侧；右侧被占则继续往后找空位。
+        let desired = clip.end_s().max(self.playhead);
+        let start = self.first_free_start(kind, track, desired, dur);
+        let index = self.append_clip(clip, start);
+        let name = self
+            .project
+            .clips
+            .get(index)
+            .map(|c| c.display_name())
+            .unwrap_or_default();
+        self.status = format!("已复制一份 {name}");
+    }
+
+    /// 波纹删除：删除后同轨后续片段整体前移，补上空隙。
+    fn ripple_delete_selected(&mut self) {
+        let Some(i) = self.selected else {
+            return;
+        };
+        let Some(clip) = self.project.clips.get(i) else {
+            return;
+        };
+        if self.project.clip_locked(i) {
+            self.status = "轨道已锁定，先解锁再删除".to_string();
+            return;
+        }
+        let (kind, track, start, end) = (clip.kind, clip.track, clip.start_s, clip.end_s());
+        let shift = end - start;
+        self.delete_selected();
+        let fps = self.project.fps.clamp(1.0, 240.0);
+        for c in &mut self.project.clips {
+            if c.kind == kind && c.track == track && c.start_s >= end - 1e-6 {
+                c.start_s = chroma_media::project::snap_to_frame(
+                    (c.start_s - shift).max(0.0),
+                    fps,
+                );
+            }
+        }
+        self.playhead = self
+            .playhead
+            .min(self.project.total_duration())
+            .max(0.0);
+        self.reset_play_position();
+        self.status = "已波纹删除片段".to_string();
     }
 
     fn step_frame(&mut self, dir: i32) {
@@ -1491,7 +2153,10 @@ impl ChromaApp {
     }
 
     /// 确保当前播放头位置有可显示的纹理。
-    fn ensure_video_frame(&mut self, ctx: &eframe::egui::Context) {
+    ///
+    /// `forward_guard` 为假时只把帧画出来，不参与播放「只许前进」的时间守卫：
+    /// 解码流热身期间用内存缓存先顶上，不能因为缓存帧时间稍晚就把后面的流帧全拦掉。
+    fn ensure_video_frame(&mut self, ctx: &eframe::egui::Context, forward_guard: bool) {
         // 播放到结尾时 top_clip_at 会返回 None，这里把时间往回挪一点，停在最后一帧。
         let total = self.project.total_duration();
         let t = self.playhead.min((total - 1e-3).max(0.0));
@@ -1516,7 +2181,7 @@ impl ChromaApp {
                 if t + span >= held.time && t < held.time + span + 1e-6 {
                     if self.video_tex_key != Some(PreviewKey::Held(index)) {
                         let (bytes, w, h, time) = (held.bytes.clone(), held.w, held.h, held.time);
-                        self.present_frame(ctx, bytes.as_slice(), w, h, Some(time));
+                        self.present_frame(ctx, bytes.as_slice(), w, h, Some(time), forward_guard);
                         self.video_tex_key = Some(PreviewKey::Held(index));
                     }
                     return;
@@ -1531,9 +2196,15 @@ impl ChromaApp {
             return;
         }
         let fps = cache.fps.max(1.0);
-        let clip_in = self.project.clips.get(index).map(|c| c.in_s).unwrap_or(0.0);
+        let (clip_in, speed) = self
+            .project
+            .clips
+            .get(index)
+            .map(|c| (c.in_s, c.speed.clamp(0.05, 8.0)))
+            .unwrap_or((0.0, 1.0));
         // 缓存可能比片段本身宽（分割后两段共用），按素材时间换算帧号。
-        let src_time = clip_in + local;
+        // 快放/慢放时片段内时间要乘速度才是素材时间。
+        let src_time = clip_in + local * speed;
         let frame_index = ((((src_time - cache.base_in) * fps).floor()).max(0.0) as usize)
             .min(cache.frames.len() - 1);
         if self.video_tex_key == Some(PreviewKey::Cache(index, frame_index)) {
@@ -1543,8 +2214,8 @@ impl ChromaApp {
         let (w, h) = (cache.w, cache.h);
         // 时间节点蒙版按项目时间判断当前帧是否在区间内。
         let frame_src_time = cache.base_in + frame_index as f64 / fps;
-        let gtime = self.project.clip_start(index) + (frame_src_time - clip_in).max(0.0);
-        self.present_frame(ctx, &cache.frames[frame_index], w, h, Some(gtime));
+        let gtime = self.project.clip_start(index) + (frame_src_time - clip_in).max(0.0) / speed;
+        self.present_frame(ctx, &cache.frames[frame_index], w, h, Some(gtime), forward_guard);
         // 被守卫拦下的帧也不会再变得有效（播放只许前进），一并记下，
         // 免得同一个过期帧每个界面帧都重新渲染一次。
         self.video_tex_key = Some(PreviewKey::Cache(index, frame_index));
@@ -1560,6 +2231,7 @@ impl ChromaApp {
         w: usize,
         h: usize,
         time: Option<f64>,
+        matrix: Option<&[[f32; 3]; 3]>,
     ) -> bool {
         let (Some(state), Some(gpu)) = (self.wgpu_state.clone(), self.gpu.as_ref()) else {
             return false;
@@ -1571,6 +2243,7 @@ impl ChromaApp {
             &self.params,
             time,
             self.lut.as_ref(),
+            matrix,
         ) {
             Ok(t) => t,
             // 这一帧画不出来（比如显存不够），让调用方走回读 / CPU 路径。
@@ -1601,6 +2274,60 @@ impl ChromaApp {
         true
     }
 
+    /// 后台取一张与暂停帧同时间点的高清帧。
+    ///
+    /// 播放跟不上时播放流的分辨率会被自动降下来，暂停留下的那一帧也就偏软。
+    /// 这里用 ffmpeg 单独取同一时间点的完整分辨率帧，到了再无缝替换，
+    /// 因为时间点完全一致，不会出现「暂停后画面往回跳」。
+    fn spawn_sharp_frame(&mut self, index: usize, time: f64) -> Option<SharpFrameJob> {
+        let clip = self.project.clips.get(index)?;
+        let clip_start = self.project.clip_start(index);
+        // `time` 是项目时间，换算回该片段的素材时间（变速片段按速度折算）。
+        let src_time = clip.source_time((time - clip_start).max(0.0));
+        let (w, h) = chroma_media::preview_size(clip.width, clip.height, self.preview_long_edge());
+        let path = PathBuf::from(&clip.path);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let frame = chroma_media::frame_at(&path, src_time, (w, h))
+                .ok()
+                .map(|img| {
+                    let mut out = Vec::with_capacity(w as usize * h as usize * 3);
+                    img.to_rgb8(&mut out, chroma_color::Transfer::Srgb);
+                    out
+                });
+            let _ = tx.send(frame);
+        });
+        Some(SharpFrameJob {
+            index,
+            time,
+            w: w as usize,
+            h: h as usize,
+            rx,
+        })
+    }
+
+    /// 暂停时检查后台高清帧是否到了；到了就替换画面（并留在 `held_frame` 里复用）。
+    fn poll_sharp_frame(&mut self, ctx: &eframe::egui::Context) {
+        let Some(job) = self.sharp_frame.take() else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok(Some(bytes)) => {
+                self.present_frame(ctx, &bytes, job.w, job.h, Some(job.time), false);
+                self.held_frame = Some(HeldFrame {
+                    index: job.index,
+                    w: job.w,
+                    h: job.h,
+                    time: job.time,
+                    bytes: Arc::new(bytes),
+                });
+                self.video_tex_key = Some(PreviewKey::Held(job.index));
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => self.sharp_frame = Some(job),
+        }
+    }
+
     /// 一帧 RGB 调色后上传成预览纹理（缓存取帧和流式播放共用）。
     ///
     /// 返回 false 表示这一帧比上次上屏的更早，被「只许前进」的守卫拦下了。
@@ -1611,11 +2338,12 @@ impl ChromaApp {
         w: usize,
         h: usize,
         time: Option<f64>,
+        forward_guard: bool,
     ) -> bool {
         // 播放中画面只许前进：流式解码刚重启时管道里可能还留着更早的帧、
         // 缓存顶帧也可能比解码流新，直接上屏就会看到「回帧」。
         // 所有上屏路径都经过这里，统一在这一处拦；用户拖动播放头时除外。
-        if let Some(t) = time {
+        if let (Some(t), true) = (time, forward_guard) {
             if self.playing && !self.scrubbing {
                 if let Some(prev) = self.last_frame_time {
                     if t + 1.0e-4 < prev {
@@ -1632,7 +2360,7 @@ impl ChromaApp {
         if fast_ok {
             // 首选：与 egui 共用 wgpu 设备，调色结果留在显存里直接采样上屏，
             // 连「回读 → Color32 → 再上传纹理」这一圈都省了。
-            let native = self.present_native_frame(ctx, bytes, w, h, time);
+            let native = self.present_native_frame(ctx, bytes, w, h, time, None);
             if native {
                 // 直方图要像素才画得出来；播放中不读回显存（会卡住等 GPU），
                 // 停在暂停的那一帧上，暂停后按下一次上屏刷新。
@@ -1646,12 +2374,24 @@ impl ChromaApp {
                 return true;
             }
         }
+        // 播放/拖时间轴时：OCIO 输入空间能化成 3×3 矩阵时，整帧调色同样交给 GPU。
+        // 这里只跳过锐化/降噪（GPU 未实现），暂停取帧与导出仍是 CPU 完整质量。
+        if !fast_ok && (self.playing || self.scrubbing) {
+            if let Some(matrix) = chroma_color::ocio::input_matrix(&self.params.color) {
+                if self.gpu_playback_ok()
+                    && self.present_native_frame(ctx, bytes, w, h, time, Some(&matrix))
+                {
+                    return true;
+                }
+            }
+        }
         // 走到这里说明这一帧画在了 CPU 纹理上（有 LUT/蒙版/几何，或快速路径出错）：
         // 显存纹理先让位，否则画面会一直停在上一帧快速路径的结果上。
         self.drop_native_id();
+        // 回读路径只在默认输入空间下可用：非默认输入的 OCIO 解码在 CPU 侧。
         let fast = if fast_ok {
             self.gpu.as_ref().and_then(|g| {
-                g.grade_preview(bytes, w, h, &self.params, time, self.lut.as_ref())
+                g.grade_preview(bytes, w, h, &self.params, time, self.lut.as_ref(), None)
                     .ok()
             })
         } else {
@@ -1688,20 +2428,32 @@ impl ChromaApp {
 
         // 输入空间 → 线性工作空间交给 OCIO（默认 sRGB 时就是原来的查表解码）。
         let pipe = self.color_pipeline();
+        let t_decode = std::time::Instant::now();
         let src = pipe.decode(bytes, w, h);
-        let img = render_image(
+        self.perf_decode_ms += t_decode.elapsed().as_secs_f64() * 1000.0;
+        let t_render = std::time::Instant::now();
+        // 播放中用 Preview 质量：跳过降噪等昂贵细节，暂停/导出仍走 Full。
+        let quality = if self.playing {
+            chroma_color::Quality::Preview
+        } else {
+            chroma_color::Quality::Full
+        };
+        let img = render_image_with(
             &src,
             &self.params,
             &self.gpu,
             self.use_gpu,
             time,
             self.lut.as_ref(),
+            quality,
         );
+        self.perf_render_ms += t_render.elapsed().as_secs_f64() * 1000.0;
         // 播放中跳过直方图（约 50 万像素逐点 powf，每帧几毫秒），暂停后再补算。
         if !self.playing {
             self.hist = Some(histogram(&img));
         }
         // CPU 路径同样复用贴图：每帧新建纹理等于每帧重新分配一块显存。
+        let t_rgb = std::time::Instant::now();
         let mut rgb = Vec::new();
         pipe.to_rgb8(&img, &mut rgb);
         let color = eframe::egui::ColorImage {
@@ -1711,6 +2463,8 @@ impl ChromaApp {
                 .map(|p| eframe::egui::Color32::from_rgb(p[0], p[1], p[2]))
                 .collect(),
         };
+        self.perf_rgb_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
+        let t_upload = std::time::Instant::now();
         match &mut self.video_tex {
             Some(tex) => tex.set(color, eframe::egui::TextureOptions::LINEAR),
             None => {
@@ -1721,13 +2475,21 @@ impl ChromaApp {
                 ))
             }
         }
+        self.perf_upload_ms += t_upload.elapsed().as_secs_f64() * 1000.0;
         true
     }
 
-    /// 播放时的预览尺寸与帧率：源不超过 60fps 就按源帧率，更高的封顶 60fps。
+    /// 播放时的预览尺寸与帧率。
+    ///
+    /// 帧率按「时间轴上的有效运动帧率」算：慢放/升格素材源帧率再高，
+    /// 时间轴上每帧也只前进 speed/源帧率，按源帧率输出只是把同一画面
+    /// 重复渲染 1/speed 次（0.25× 的 120fps 素材会被当成 60fps 播，
+    /// 每帧调色要跑两遍），所以按 `源帧率 × speed` 输出，封顶 60fps。
     fn stream_geometry(clip: &Clip, long_edge: u32) -> ((u32, u32), f64) {
         let size = chroma_media::preview_size(clip.width, clip.height, long_edge);
-        (size, clip.fps.clamp(5.0, PLAY_MAX_FPS))
+        let speed = clip.speed.clamp(0.05, 8.0);
+        let fps = (clip.fps * speed).clamp(5.0, PLAY_MAX_FPS);
+        (size, fps)
     }
 
     /// 从 `index` 开始、在同一轨道上首尾相接的片段跑到哪一段结束。
@@ -1750,6 +2512,10 @@ impl ChromaApp {
                 || (next.fps - cur.fps).abs() > 1e-3
                 || next.width != cur.width
                 || next.height != cur.height
+                || (next.speed - cur.speed).abs() > 1e-6
+                // 切点两侧有淡入淡出时不能连成一条流，否则淡入淡出会被跳过。
+                || cur.fade_out_s > 0.01
+                || next.fade_in_s > 0.01
                 || gap < -step
                 || gap > MAX_FORWARD_GAP
                 || (next.start_s - cur.end_s()).abs() > 0.05
@@ -1769,19 +2535,18 @@ impl ChromaApp {
         let out_s = self.project.clips
             [Self::contiguous_run_end(&self.project.clips, clip_index)]
         .out_s;
-        let (size, fps) = Self::stream_geometry(clip, self.preview_long_edge());
+        let (size, fps) = Self::stream_geometry(clip, self.stream_long_edge());
         let base_in = src_time.max(clip.in_s).min(clip.out_s);
-        // 1080p 及以下实测软解比 d3d11va 更快（硬解要多一次显存回读），
-        // 只在更大分辨率的素材上尝试硬解；失败再自动退回软解。
-        let want_hw = self.hw_decode_ok.load(Ordering::Relaxed)
-            && clip.width * clip.height > 1920 * 1080;
+        let speed = clip.speed.clamp(0.05, 8.0);
+        // 实测硬解（d3d11va）要多一次显存回读，4K 预览反而明显慢于软解，
+        // 播放流统一走软解；解码跟不上时由 `update_play_stream` 自动降分辨率。
 
         // 缓冲别开太深：8 帧（约 0.25s）既够吸收解码抖动，又不会让画面明显滞后。
         let (tx, rx) = sync_channel::<StreamMsg>(8);
-        let hw_flag = self.hw_decode_ok.clone();
+        let source = (clip.width, clip.height);
         std::thread::spawn(move || {
             let mut decoder = match chroma_media::StreamDecoder::open(
-                &path, base_in, out_s, size, fps, want_hw,
+                &path, base_in, out_s, size, source, fps, speed,
             ) {
                 Ok(d) => d,
                 Err(_) => {
@@ -1789,25 +2554,11 @@ impl ChromaApp {
                     return;
                 }
             };
-            let mut produced = 0usize;
             loop {
                 match decoder.read_frame() {
                     Ok(Some(buf)) => {
-                        produced += 1;
                         if tx.send(StreamMsg::Frame(buf)).is_err() {
                             return;
-                        }
-                    }
-                    // 一帧都没出来且开了硬解：多半是该显卡/素材解不了，换软解重来。
-                    Ok(None) if produced == 0 && want_hw => {
-                        match chroma_media::StreamDecoder::open(
-                            &path, base_in, out_s, size, fps, false,
-                        ) {
-                            Ok(d) => {
-                                hw_flag.store(false, Ordering::Relaxed);
-                                decoder = d;
-                            }
-                            Err(_) => break,
                         }
                     }
                     _ => break,
@@ -1824,13 +2575,27 @@ impl ChromaApp {
             current: None,
             shown_ts: None,
             next_ts: base_in,
+            // 解码器输出按目标帧率走，setpts 已把时间压缩/拉长，这里按源时间步进。
+            step: speed / fps,
             last_req: src_time,
+            last_tick: std::time::Instant::now(),
+            late_since: None,
             ended: false,
         })
     }
 
     /// 从 `src_time` 起重开一条流式解码流，替换掉旧的那条。
     fn start_play_stream(&mut self, clip_index: usize, src_time: f64) {
+        // CPU 预览路径（OCIO、降噪、纹理/清晰度/去朦胧）在 720p 一帧要几十毫秒，
+        // 起播就别先跑满分辨率再等自动降级：直接从半分辨率起播，
+        // 避免开头几秒像 PPT 一样卡。GPU 播放路径（含 OCIO 输入矩阵）不用降。
+        if self.playback_scale >= 0.999
+            && !(self.fast_preview_ok() || self.gpu_playback_ok())
+        {
+            self.playback_scale = 0.5;
+            self.playback_scale_gpu = false;
+            self.ui_dt_avg = 0.0;
+        }
         // 先放掉旧流：解码线程发送失败后会自行退出，子进程随 Drop 结束。
         self.play_stream = self.spawn_stream(clip_index, src_time);
         self.pending_stream = None;
@@ -1851,6 +2616,7 @@ impl ChromaApp {
         self.play_stream = None;
         self.pending_stream = None;
         self.video_tex_key = None;
+        self.sharp_frame = None;
     }
 
     /// 丢掉当前预览画面（换工程、撤销回滚）：显存里的预览纹理也一起注销。
@@ -1858,6 +2624,7 @@ impl ChromaApp {
         self.video_tex = None;
         self.video_tex_key = None;
         self.held_frame = None;
+        self.sharp_frame = None;
         self.drop_native_id();
     }
 
@@ -1899,6 +2666,8 @@ impl ChromaApp {
     fn update_play_stream(&mut self, ctx: &eframe::egui::Context) {
         // 播放解码要独占 CPU：缓存解码一开播就让路，暂停后再解。
         self.cancel_decode_jobs();
+        // 开播后暂停补帧的结果已经没用了（时间点会被新画面顶掉）。
+        self.sharp_frame = None;
         let total = self.project.total_duration();
         let t = self.playhead.min((total - 1e-3).max(0.0));
         let Some((index, local)) = self.project.top_clip_at(t) else {
@@ -1906,37 +2675,73 @@ impl ChromaApp {
             self.pending_stream = None;
             return;
         };
-        let (clip_in, clip_fps, clip_w, clip_h) = match self.project.clips.get(index) {
-            Some(c) => (c.in_s, c.fps, c.width, c.height),
+        let (clip_in, clip_fps, clip_w, clip_h, clip_speed) = match self.project.clips.get(index) {
+            Some(c) => (
+                c.in_s,
+                c.fps,
+                c.width,
+                c.height,
+                c.speed.clamp(0.05, 8.0),
+            ),
             None => {
                 self.play_stream = None;
                 self.pending_stream = None;
                 return;
             }
         };
-        let src_time = clip_in + local;
-        let fps = clip_fps.clamp(5.0, PLAY_MAX_FPS);
-        let (want_w, want_h) = chroma_media::preview_size(clip_w, clip_h, self.preview_long_edge());
-        let half = 0.5 / fps;
+        let src_time = clip_in + local * clip_speed;
+        // 与 `stream_geometry` 保持一致：慢放素材按时间轴上的有效帧率取帧。
+        let fps = (clip_fps * clip_speed).clamp(5.0, PLAY_MAX_FPS);
+        let (want_w, _) = chroma_media::preview_size(clip_w, clip_h, self.stream_long_edge());
+        let half = 0.5 * clip_speed / fps;
 
         // 拖时间轴时先用内存缓存顶住，别每一帧都重启一次 ffmpeg。
         if self.scrubbing {
             self.pending_stream = None;
-            self.ensure_video_frame(ctx);
+            self.ensure_video_frame(ctx, true);
             return;
         }
 
-        // 换片段、往回跳、或往前跳超过 0.5s，就重开一条流。
+        // 空间类效果全关后播放不再需要降分辨率：直接恢复完整分辨率。
+        // （降级也可能是被这三项拖垮的，关掉它们就没必要一直软着播。）
+        if self.playback_scale_gpu
+            && self.playback_scale < 1.0
+            && self.params.basic.texture == 0.0
+            && self.params.basic.clarity == 0.0
+            && self.params.basic.dehaze == 0.0
+        {
+            self.playback_scale = 1.0;
+            self.playback_scale_gpu = false;
+            self.ui_dt_avg = 0.0;
+            self.play_stream = None;
+        }
+
+        // 新流热身（点播放、跳转、换片段）时先用内存缓存把播放头位置画出来：
+        // 否则屏幕上会停在跳转前的旧画面，体感就是「点了没反应」。
+        // 这里不参与「只许前进」守卫，避免缓存帧把随后到达的流帧全拦掉。
+        if self.play_wait_frame {
+            self.ensure_video_frame(ctx, false);
+        }
+
+        // 换片段、往回跳、或往前跳超过 1.5s，就重开一条流。
         // 同一段连续素材里前向的小空隙（分割时删掉的几帧到半秒）不重开：
         // 流本来就一路解码到这段末尾，跨过空隙时按播放时间跳帧即可，
         // 重开一次要等 0.4–1.2s 出首帧，那才是「卡在某一帧」的来源。
-        let delta = self
-            .play_stream
-            .as_ref()
-            .map_or(0.0, |s| src_time - s.last_req);
+        let now = std::time::Instant::now();
+        let play_since = *self.play_started.get_or_insert(now);
+        let (delta, wall) = match self.play_stream.as_ref() {
+            Some(s) => (
+                src_time - s.last_req,
+                now.duration_since(s.last_tick).as_secs_f64(),
+            ),
+            None => (0.0, 0.0),
+        };
         // 容差留 80ms（约 5 帧）：暂停后恢复时播放头会回到刚显示的那一帧，
         // 这点回退不值得重开 ffmpeg（一次要 0.4–1.2s 才出首帧）。
-        let jumped = delta < -0.08 || delta > 0.5;
+        // 前向只在「播放头走得比墙钟还快」时才当作跳转：
+        // 拖窗口/界面掉帧时播放头是被墙钟推着走的，delta 和 wall 一起变大，
+        // 这种卡顿不该触发 ffmpeg 冷启动（冷启动反而会卡得更久）。
+        let jumped = delta < -0.08 || delta > wall.max(0.02) + 0.35;
         let restart = match &self.play_stream {
             None => true,
             Some(s) => {
@@ -1946,9 +2751,11 @@ impl ChromaApp {
                         && !s.ended);
                 !same_run
                     || jumped
-                    || s.w != want_w as usize
-                    || s.h != want_h as usize
-                    || (s.ended && src_time > s.next_ts + 2.0 / fps)
+                    // 窗口大小变化不立刻重开：解码流冷启动要等首帧，
+                    // 拖窗口时每变一点就重启会一直卡。尺寸差超过 25% 才值得换。
+                    || want_w as usize * 4 > s.w * 5
+                    || want_w as usize * 5 < s.w * 4
+                    || (s.ended && src_time > s.next_ts + 2.0 * clip_speed / fps)
             }
         };
         if restart {
@@ -1964,6 +2771,9 @@ impl ChromaApp {
             };
             if reuse {
                 self.play_stream = self.pending_stream.take();
+                if let Some(s) = self.play_stream.as_mut() {
+                    s.last_tick = now;
+                }
                 // 预起流可能还没吐出首帧（尤其同时有多条流在解码时），
                 // 这时也要先垫住播放头，否则播放头独自往前走，画面只能定格等帧。
                 self.play_wait_frame = true;
@@ -1984,6 +2794,7 @@ impl ChromaApp {
                 return;
             };
             stream.last_req = src_time;
+            stream.last_tick = now;
             // 收帧；缓冲按时间算，0.4s 足够吸收界面偶尔的卡顿（重绘慢、掉到 30fps、
             // 窗口被拖动），又不会让画面明显滞后于播放头。
             // 之前按 6 帧封顶，界面慢时每帧只取一帧，解码被 UI 帧率掐住，
@@ -1993,7 +2804,7 @@ impl ChromaApp {
                 match stream.rx.try_recv() {
                     Ok(StreamMsg::Frame(bytes)) => {
                         let ts = stream.next_ts;
-                        stream.next_ts += 1.0 / fps;
+                        stream.next_ts += stream.step;
                         stream.ahead.push_back((ts, bytes));
                     }
                     Ok(StreamMsg::Ended) => {
@@ -2007,22 +2818,23 @@ impl ChromaApp {
                     }
                 }
             }
-            // 上屏：解码是一阵一阵的，一次涌来好几帧时如果直接把「所有到点的帧」
-            // 都吞掉，画面就会一下跳过两三帧，看着就是一顿。这里一次只前进一帧，
-            // 让偶尔的延迟变成轻微滞后，而不是跳帧；只有落后超过 0.2s 才追一次时间。
+            // 上屏：把已经到点的帧一次取完，只显示最新的一帧。
+            // 之前每个界面帧只前进一帧，界面帧率低于源帧率（比如 50Hz 界面对 60fps
+            // 素材）时画面会持续落后，积到 0.2s 再整段跳过，看起来就是周期性一顿。
+            // 直接丢掉中间帧、永远显示最接近播放头的一帧，运动才跟得上墙钟。
             if let Some(&(ts, _)) = stream.ahead.front() {
                 if ts <= src_time + half {
-                    if src_time - ts > 0.2 {
-                        while let Some(&(t, _)) = stream.ahead.front() {
-                            if t > src_time + half {
-                                break;
-                            }
-                            if let Some(f) = stream.ahead.pop_front() {
-                                stream.current = Some(f);
-                            }
+                    let mut picked = None;
+                    while let Some(&(t, _)) = stream.ahead.front() {
+                        if t > src_time + half {
+                            break;
                         }
-                    } else if let Some(f) = stream.ahead.pop_front() {
-                        stream.current = Some(f);
+                        if let Some(f) = stream.ahead.pop_front() {
+                            picked = Some(f);
+                        }
+                    }
+                    if picked.is_some() {
+                        stream.current = picked;
                     }
                 }
             }
@@ -2038,17 +2850,54 @@ impl ChromaApp {
         };
         let Some((ts, bytes, w, h)) = present else {
             // 还没出帧（刚起播/刚跳转/刚换片段）：保持当前画面，等第一条流帧。
-            // 这里不能拿内存缓存帧顶：缓存帧的时间往往落在刚起的流帧之后，
-            // 会把「只许前进」的守卫推高，随后的流帧连续被拒，画面就长时间
-            // 停在缓存帧上不动，而播放头还在往前走。
+            // 预卷阶段已经用缓存帧把播放头位置画出来了（见 update_play_stream 开头），
+            // 这里不动画面，避免缓存帧把「只许前进」守卫推高。
             return;
         };
         // 时间节点蒙版按项目时间判断当前帧是否在区间内。
-        let gtime = self.project.clip_start(index) + (ts - clip_in).max(0.0);
+        let gtime = self.project.clip_start(index) + (ts - clip_in).max(0.0) / clip_speed;
         // 首帧到屏，预卷结束，播放头开始走。
         self.play_wait_frame = false;
         let bytes = Arc::new(bytes);
-        if self.present_frame(ctx, bytes.as_slice(), w, h, Some(gtime)) {
+        let t0 = std::time::Instant::now();
+        let presented = self.present_frame(ctx, bytes.as_slice(), w, h, Some(gtime), true);
+        let elapsed = self.perf_last.elapsed().as_secs_f64();
+        if self.perf_log {
+            self.perf_frames += 1;
+            self.perf_present_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        if self.perf_log && elapsed >= 1.0 && self.perf_frames > 0 {
+            let fps = self.perf_frames as f64 / elapsed;
+            let n = self.perf_frames as f64;
+            let avg = self.perf_present_ms / n;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::env::temp_dir().join("chroma_perf.log"))
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    f,
+                    "fps={fps:.1} present={avg:.1}ms [decode={:.1} render={:.1} rgb={:.1} upload={:.1}] scale={:.2} size={w}x{h} ui_dt={:.1}ms fast={} gpu={}",
+                    self.perf_decode_ms / n,
+                    self.perf_render_ms / n,
+                    self.perf_rgb_ms / n,
+                    self.perf_upload_ms / n,
+                    self.playback_scale,
+                    self.ui_dt_avg * 1000.0,
+                    self.fast_preview_ok(),
+                    self.gpu_playback_ok()
+                );
+            }
+            self.perf_last = std::time::Instant::now();
+            self.perf_frames = 0;
+            self.perf_present_ms = 0.0;
+            self.perf_decode_ms = 0.0;
+            self.perf_render_ms = 0.0;
+            self.perf_rgb_ms = 0.0;
+            self.perf_upload_ms = 0.0;
+        }
+        if presented {
             self.video_tex_key = None;
             // 留住这一帧：暂停后直接复用，别让低帧率的预览缓存把画面拉回去。
             self.held_frame = Some(HeldFrame {
@@ -2058,6 +2907,64 @@ impl ChromaApp {
                 time: gtime,
                 bytes,
             });
+        }
+
+        // 播放流畅度自适应。
+        //
+        // 两类跟不上都归到这里：
+        // - 解码落后（帧时间比播放头早 150ms 以上）：4K、长 GOP、弱 CPU 都可能这样；
+        // - 界面掉帧（播放中平均帧时间超过 42ms）：集成显卡上纹理/清晰度/去朦胧
+        //   每帧要跑二十多趟全帧 compute，GPU 吞吐不够时界面只能跑到十几 fps。
+        //
+        // 处理方式都是下调播放流的分辨率：GPU 计算量和缩放开销都跟像素数成正比，
+        // 一档就能从十几 fps 回到 60fps。只影响播放流，缓存和暂停取帧仍是完整分辨率，
+        // 暂停后还会再补一张同时间点的高清帧（见 `spawn_sharp_frame`）。
+        let late = src_time - ts;
+        let ui_dt = ctx.input(|i| i.stable_dt);
+        // 起播前两秒的掉帧多是建纹理/编译着色器的热身，不能据此降级。
+        let warmed_up = now.duration_since(play_since).as_secs_f64() > 2.0;
+        // 用滑动平均判断「持续掉帧」：单帧尖峰（建纹理、音频启动）不该触发降级，
+        // 但偶发的一两帧变快也不该把整段卡顿「洗掉」。
+        self.ui_dt_avg = if self.ui_dt_avg <= 0.0 {
+            ui_dt
+        } else {
+            self.ui_dt_avg * 0.85 + ui_dt * 0.15
+        };
+        let mut slow_for = 0.0;
+        if let Some(s) = self.play_stream.as_mut() {
+            if late > 0.15 {
+                let start = *s.late_since.get_or_insert(now);
+                slow_for = now.duration_since(start).as_secs_f64();
+            } else if late < 0.05 {
+                s.late_since = None;
+            }
+        }
+        // 不到 48fps 就算明显不跟手（正常是 16–20ms）。
+        // 60Hz 屏上超过一帧的预算会直接掉到 30fps（两帧间隔），所以阈值要卡在 21ms。
+        let ui_slow = warmed_up && late <= 0.15 && self.ui_dt_avg > 0.021;
+        // 重特效播放允许降到 1/3 分辨率；否则 720p 就是尽头，
+        // 核显上每帧仍要 20ms 以上，界面永远卡在 30fps 以下。
+        let scale_floor = if self.heavy_effects() { 0.33 } else { 0.5 };
+        if (ui_slow || slow_for > 0.9) && self.playback_scale > scale_floor + 0.01 {
+            if ui_slow {
+                // GPU 撑不住：调色/空间效果的开销大致跟像素数成正比，
+                // 按实测帧时间直接算出「刚好回到 60fps」的比例（像素数∝面积，
+                // 所以比值开方），重特效允许一步降得更狠，减少反复重开流。
+                let lo = if self.heavy_effects() { 0.35 } else { 0.5 };
+                let ratio = ((1.0 / 70.0) / self.ui_dt_avg).sqrt().clamp(lo, 0.9);
+                self.playback_scale = (self.playback_scale * ratio).max(scale_floor);
+                self.playback_scale_gpu = true;
+            } else {
+                self.playback_scale = (self.playback_scale * 0.8).max(scale_floor);
+            }
+            // 换了新流重新量：不然旧的滑动平均会把新分辨率也判成卡。
+            self.ui_dt_avg = 0.0;
+            self.status = if ui_slow {
+                "预览渲染吃力，已自动降低播放分辨率以保证流畅".to_string()
+            } else {
+                "解码跟不上，已自动降低预览分辨率以保证流畅".to_string()
+            };
+            self.start_play_stream(index, src_time);
         }
     }
 
@@ -2127,8 +3034,15 @@ impl ChromaApp {
         self.play_stream = None;
         self.pending_stream = None;
         self.last_frame_time = None;
+        // 新工程重新给播放分辨率一次机会（上一个工程学到的降级不沿用）。
+        self.playback_scale = 1.0;
+        self.playback_scale_gpu = false;
+        self.ui_dt_avg = 0.0;
         self.stop_audio();
         self.clear_video_preview();
+        self.preview_layers.clear();
+        self.preview_layers_key = None;
+        self.preview_drag = None;
         self.source = None;
         self.preview = None;
         self.img_path = None;
@@ -2204,7 +3118,7 @@ impl ChromaApp {
                 };
                 egui::Frame::none().inner_margin(margin).show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("Chroma 剪辑")
+                        egui::RichText::new("Ycolor")
                             .size(30.0)
                             .color(egui::Color32::WHITE),
                     );
@@ -2348,8 +3262,9 @@ impl ChromaApp {
                 bottom: 10.0,
             });
         egui::SidePanel::left("media")
-            .exact_width(236.0)
-            .resizable(false)
+            .default_width(236.0)
+            .width_range(180.0..=460.0)
+            .resizable(true)
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2511,7 +3426,7 @@ impl ChromaApp {
         }
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("project.chroma")
-            .add_filter("Chroma 工程", &["chroma", "json"])
+            .add_filter("Ycolor 工程", &["chroma", "json"])
             .save_file()
         else {
             return;
@@ -2530,7 +3445,7 @@ impl ChromaApp {
 
     fn open_project(&mut self, ctx: &eframe::egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Chroma 工程", &["chroma", "json"])
+            .add_filter("Ycolor 工程", &["chroma", "json"])
             .pick_file()
         else {
             return;
@@ -2574,7 +3489,7 @@ impl ChromaApp {
     /// 导出设置窗口：封装 / 编码器 / 速度 / 质量 / 色度 / 音频。
     fn export_settings_window(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
-        use chroma_media::{AudioMode, Codec, Container, Speed};
+        use chroma_media::{AudioMode, Codec, ColorRange, ColorSpace, Container, PixelFormat, Speed};
 
         if !self.export_open {
             return;
@@ -2592,34 +3507,51 @@ impl ChromaApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
                 let cfg = &mut self.export_cfg;
+                // 预估和实际导出用同一个帧率（慢放素材按有效帧率算）。
+                cfg.fps = self.project.effective_fps();
 
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("封装").size(12.0).color(theme::TEXT_MUTE));
-                    for (c, label) in [(Container::Mp4, "MP4"), (Container::Mkv, "MKV")] {
-                        if ui.selectable_label(cfg.container == c, label).clicked() {
-                            cfg.container = c;
+                ui.add_enabled_ui(cfg.codec != Codec::ProRes, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("封装").size(12.0).color(theme::TEXT_MUTE));
+                        for (c, label) in [
+                            (Container::Mp4, "MP4"),
+                            (Container::Mkv, "MKV"),
+                            (Container::Mov, "MOV"),
+                        ] {
+                            if ui.selectable_label(cfg.container == c, label).clicked() {
+                                cfg.container = c;
+                            }
                         }
-                    }
+                    });
                 });
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("编码").size(12.0).color(theme::TEXT_MUTE));
-                    for (c, label) in [(Codec::H264, "H.264"), (Codec::H265, "H.265")] {
-                        if ui.selectable_label(cfg.codec == c, label).clicked() {
+                    for c in [Codec::H264, Codec::H265, Codec::ProRes] {
+                        if ui.selectable_label(cfg.codec == c, c.label()).clicked() {
                             cfg.codec = c;
+                            if c == Codec::ProRes {
+                                // ProRes 的标准封装是 MOV；无损对它没有意义。
+                                cfg.container = Container::Mov;
+                                cfg.lossless = false;
+                            } else if !cfg.pixel_format.supported_by(c) {
+                                cfg.pixel_format = PixelFormat::Yuv420p;
+                            }
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("速度").size(12.0).color(theme::TEXT_MUTE));
-                    for s in [Speed::Ultra, Speed::Fast, Speed::Medium, Speed::Slow] {
-                        if ui.selectable_label(cfg.speed == s, s.label()).clicked() {
-                            cfg.speed = s;
+                ui.add_enabled_ui(cfg.codec != Codec::ProRes, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("速度").size(12.0).color(theme::TEXT_MUTE));
+                        for s in [Speed::Ultra, Speed::Fast, Speed::Medium, Speed::Slow] {
+                            if ui.selectable_label(cfg.speed == s, s.label()).clicked() {
+                                cfg.speed = s;
+                            }
                         }
-                    }
+                    });
                 });
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("画质").size(12.0).color(theme::TEXT_MUTE));
-                    ui.add_enabled_ui(!cfg.lossless, |ui| {
+                    ui.add_enabled_ui(!cfg.lossless && cfg.codec != Codec::ProRes, |ui| {
                         for (name, crf) in chroma_media::QUALITY_PRESETS {
                             let on = cfg.crf == crf;
                             if ui
@@ -2631,38 +3563,59 @@ impl ChromaApp {
                             }
                         }
                     });
-                    let tag = match chroma_media::quality_label(cfg.crf) {
-                        Some(n) => format!("{n}（CRF {}）", cfg.crf),
-                        None => format!("自定义（CRF {}）", cfg.crf),
+                    let tag = if cfg.codec == Codec::ProRes {
+                        "ProRes 固定码率".to_string()
+                    } else {
+                        match chroma_media::quality_label(cfg.crf) {
+                            Some(n) => format!("{n}（CRF {}）", cfg.crf),
+                            None => format!("自定义（CRF {}）", cfg.crf),
+                        }
                     };
                     ui.label(egui::RichText::new(tag).size(11.0).color(theme::TEXT_MUTE));
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut cfg.lossless, "无损")
-                        .on_hover_text("CRF 0 + 4:4:4，逐像素无损；文件会很大，部分播放器不支持 4:4:4");
+                    ui.add_enabled_ui(cfg.codec != Codec::ProRes, |ui| {
+                        ui.checkbox(&mut cfg.lossless, "无损").on_hover_text(
+                            "CRF 0 + 4:4:4，逐像素无损；文件会很大，部分播放器不支持 4:4:4",
+                        );
+                    });
                     ui.add_enabled(
-                        !cfg.lossless,
+                        !cfg.lossless && cfg.codec != Codec::ProRes,
                         egui::Slider::new(&mut cfg.crf, 0..=35).text("CRF 质量"),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut cfg.chroma444, "4:4:4 色度")
-                        .on_hover_text("不丢弃彩色细节；4:2:0 在纯色边缘会有轻微彩色损失");
-                });
-                ui.horizontal(|ui| {
-                    let can10 = cfg.codec == Codec::H265 && !cfg.lossless && !cfg.chroma444;
-                    if !can10 {
-                        cfg.depth10 = false;
-                    }
-                    if ui
-                        .add_enabled(can10, egui::Checkbox::new(&mut cfg.depth10, "10 位色深"))
-                        .on_hover_text(
-                            "H.265 10 位（yuv420p10le）：渐变与暗部色带明显更少，只走 CPU 编码；Windows 需安装「HEVC 视频扩展」",
-                        )
-                        .changed()
-                        && cfg.depth10
-                    {
-                        cfg.hardware = false;
+                    ui.label(egui::RichText::new("采样").size(12.0).color(theme::TEXT_MUTE));
+                    if cfg.codec == Codec::ProRes {
+                        let _ = ui.selectable_label(true, PixelFormat::Yuv422p10.label());
+                        ui.label(
+                            egui::RichText::new("ProRes 固定 10 位 4:2:2")
+                                .size(11.0)
+                                .color(theme::TEXT_MUTE),
+                        );
+                    } else if cfg.lossless {
+                        let _ = ui.selectable_label(true, "4:4:4 8 位");
+                        ui.label(
+                            egui::RichText::new("无损固定 4:4:4")
+                                .size(11.0)
+                                .color(theme::TEXT_MUTE),
+                        );
+                    } else {
+                        let formats: &[PixelFormat] = if cfg.codec == Codec::H264 {
+                            &[PixelFormat::Yuv420p]
+                        } else {
+                            &[
+                                PixelFormat::Yuv420p,
+                                PixelFormat::Yuv420p10,
+                                PixelFormat::Yuv422p10,
+                                PixelFormat::Yuv444p10,
+                            ]
+                        };
+                        for &p in formats {
+                            if ui.selectable_label(cfg.pixel_format == p, p.label()).clicked() {
+                                cfg.pixel_format = p;
+                            }
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
@@ -2694,12 +3647,16 @@ impl ChromaApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    let enabled = !cfg.lossless && !cfg.chroma444 && !cfg.depth10;
+                    let enabled = !cfg.lossless
+                        && cfg.codec != Codec::ProRes
+                        && cfg.pixel_format == PixelFormat::Yuv420p
+                        && cfg.color_space == ColorSpace::Rec709
+                        && cfg.color_range == ColorRange::Limited;
                     ui.add_enabled(enabled, egui::Checkbox::new(&mut cfg.hardware, "硬件编码"))
                         .on_hover_text("优先用显卡编码（NVENC / QSV / AMF），速度更快、CPU 占用更低；探测不到会自动回退 CPU");
                     if !enabled && cfg.hardware {
                         ui.label(
-                            egui::RichText::new("无损/4:4:4/10 位只能用 CPU 编码")
+                            egui::RichText::new("仅 4:2:0 8 位 + Rec.709 限制范围可用")
                                 .size(11.0)
                                 .color(theme::TEXT_MUTE),
                         );
@@ -2717,13 +3674,70 @@ impl ChromaApp {
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("色彩空间").size(12.0).color(theme::TEXT_MUTE));
+                    for c in [ColorSpace::Rec709, ColorSpace::DisplayP3, ColorSpace::Rec2020] {
+                        if ui
+                            .selectable_label(cfg.color_space == c, c.label())
+                            .on_hover_text(match c {
+                                ColorSpace::Rec709 => "标准 sRGB / Rec.709 原色，兼容性最好",
+                                ColorSpace::DisplayP3 => {
+                                    "Display P3-D65：苹果设备、HDR 显示器的广色域；导出时做真实原色转换"
+                                }
+                                ColorSpace::Rec2020 => {
+                                    "Rec.2020 广色域（SDR 10 位 OETF）；适合 10 位母版，普通播放器可能偏色"
+                                }
+                            })
+                            .clicked()
+                        {
+                            cfg.color_space = c;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("亮度范围").size(12.0).color(theme::TEXT_MUTE));
+                    for r in [ColorRange::Limited, ColorRange::Full] {
+                        if ui
+                            .selectable_label(cfg.color_range == r, r.label())
+                            .on_hover_text(match r {
+                                ColorRange::Limited => "视频标准范围（16–235），刻录/网络播放兼容性最好",
+                                ColorRange::Full => "0–255 全范围；部分播放器会按限制范围错误显示",
+                            })
+                            .clicked()
+                        {
+                            cfg.color_range = r;
+                        }
+                    }
+                });
 
                 let hint = match (cfg.container, cfg.audio) {
-                    (Container::Mkv, AudioMode::Lossless) => "无损音频使用 FLAC；视频按 bt709 全流程标记，避免偏色。",
-                    (Container::Mp4, AudioMode::Lossless) => "无损音频使用 ALAC；Windows 自带播放器可能无法播放 ALAC，建议选 AAC。",
-                    _ => "视频按 bt709 全流程标记，避免偏色。",
+                    (Container::Mkv, AudioMode::Lossless) => "无损音频使用 FLAC。",
+                    (Container::Mp4, AudioMode::Lossless) | (Container::Mov, AudioMode::Lossless) => {
+                        "无损音频使用 ALAC；Windows 自带播放器可能无法播放 ALAC，建议选 AAC。"
+                    }
+                    _ => "",
                 };
-                ui.label(egui::RichText::new(hint).size(11.0).color(theme::TEXT_MUTE));
+                if !hint.is_empty() {
+                    ui.label(egui::RichText::new(hint).size(11.0).color(theme::TEXT_MUTE));
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "视频标记：{} · {}；P3 / Rec.2020 会先做色域转换再编码。",
+                        cfg.color_space.label(),
+                        cfg.color_range.label()
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTE),
+                );
+                if cfg.codec == Codec::ProRes {
+                    ui.label(
+                        egui::RichText::new(
+                            "ProRes 422 HQ 体积约为 H.264 的十倍，适合送后期；普通播放器可能需要第三方解码器",
+                        )
+                        .size(11.0)
+                        .color(theme::TEXT_MUTE),
+                    );
+                }
                 if cfg.codec == Codec::H265 {
                     ui.label(
                         egui::RichText::new(
@@ -2733,10 +3747,10 @@ impl ChromaApp {
                         .color(theme::TEXT_MUTE),
                     );
                 }
-                if cfg.lossless || cfg.chroma444 {
+                if cfg.lossless || (cfg.codec != Codec::ProRes && cfg.pixel_format.chroma444()) {
                     ui.label(
                         egui::RichText::new(
-                            "4:4:4 视频体积可达原片十几倍，且 Windows 自带播放器多数无法播放；需要兼容性请关闭无损/4:4:4",
+                            "4:4:4 视频体积可达原片十几倍，且 Windows 自带播放器多数无法播放；需要兼容性请改用 4:2:0",
                         )
                         .size(11.0)
                         .color(theme::ACCENT),
@@ -2748,12 +3762,21 @@ impl ChromaApp {
                     .params
                     .geometry
                     .canvas_size(self.project.width as usize, self.project.height as usize);
+                let pix_label = if cfg.codec == Codec::ProRes {
+                    PixelFormat::Yuv422p10.label()
+                } else if cfg.lossless {
+                    "4:4:4 8 位"
+                } else {
+                    cfg.pixel_format.label()
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "输出 {w}×{h}　·　比例 {}　·　{} 帧/秒　·　{}",
+                        "输出 {w}×{h}　·　比例 {}　·　{} 帧/秒　·　{} · {} · {}",
                         self.params.geometry.aspect.label(),
-                        self.project.fps,
-                        cfg.codec.label()
+                        self.project.effective_fps(),
+                        cfg.codec.label(),
+                        pix_label,
+                        cfg.color_space.label()
                     ))
                     .size(11.5)
                     .color(theme::TEXT_MUTE),
@@ -2815,13 +3838,21 @@ impl ChromaApp {
             self.status = "上一次导出还在进行".to_string();
             return;
         }
-        let ext = self.export_cfg.container.ext();
+        // ProRes 强制使用 MOV（QuickTime 生态的标准封装）；其余按用户选择。
+        let prores = self.export_cfg.codec.is_prores();
+        let ext = if prores {
+            "mov"
+        } else {
+            self.export_cfg.container.ext()
+        };
+        let filter_label = match ext {
+            "mp4" => "MP4 视频",
+            "mov" => "MOV 视频",
+            _ => "MKV 视频",
+        };
         let Some(out_path) = rfd::FileDialog::new()
             .set_file_name(format!("chroma-export.{ext}"))
-            .add_filter(
-                if ext == "mp4" { "MP4 视频" } else { "MKV 视频" },
-                &[ext],
-            )
+            .add_filter(filter_label, &[ext])
             .save_file()
         else {
             return;
@@ -2845,6 +3876,9 @@ impl ChromaApp {
         project.fps = project.fps.clamp(1.0, 240.0);
 
         let mut settings = self.export_cfg.clone();
+        if settings.codec.is_prores() {
+            settings.container = chroma_media::Container::Mov;
+        }
         // 输出尺寸跟随比例设置：交替换算成编码画布，解码端负责裁切与补边。
         let (out_w, out_h) = project
             .params
@@ -2853,8 +3887,8 @@ impl ChromaApp {
         settings.width = (out_w as u32 & !1).max(16);
         settings.height = (out_h as u32 & !1).max(16);
         settings.crop = project.params.geometry.crop;
-        settings.fps = project.fps;
-        let use_gpu = self.use_gpu;
+        // 导出帧率按时间轴的有效帧率走：慢放素材不会再把同一画面重复导出多遍。
+        settings.fps = project.effective_fps();
         let lut = self.lut.clone();
 
         let (tx, rx) = channel();
@@ -2863,21 +3897,11 @@ impl ChromaApp {
         self.export_text = "准备导出…".to_string();
 
         std::thread::spawn(move || {
-            let gpu = if use_gpu { Gpu::new().ok() } else { None };
+            // 导出统一走 CPU 调色：4K 素材在 GPU 上每帧要分配上 GB 的中间纹理，
+            // 多线程并发时会把集成显卡的共享显存打满，整台机器卡死在准备阶段。
             let params = project.params.clone();
             let grade = |img: &mut Image, t: f64| {
-                let mut done = false;
-                if params.local.is_empty() && chroma_gpu::detail_supported(&params) {
-                    if let Some(g) = gpu.as_ref() {
-                        if let Ok(result) = g.grade(img, &params) {
-                            *img = result;
-                            done = true;
-                        }
-                    }
-                }
-                if !done {
-                    chroma_color::apply_at(img, &params, Some(t));
-                }
+                chroma_color::apply_at(img, &params, Some(t));
                 if let Some(lut) = lut.as_ref() {
                     chroma_color::lut::apply(img, lut, params.lut.strength);
                 }
@@ -2886,16 +3910,15 @@ impl ChromaApp {
             let mut progress = move |p: f32, text: String| {
                 let _ = tx_progress.send(ExportMsg::Progress(p, text));
             };
-            let result = chroma_media::export(
-                &project,
-                &out_path,
-                &settings,
-                &grade,
-                &mut progress,
-            );
+            // 导出线程里任何 panic（显存不足、ffmpeg 解析异常等）都要变成
+            // 界面上的失败提示；否则通道断开后界面会一直停在「准备导出…」。
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                chroma_media::export(&project, &out_path, &settings, &grade, &mut progress)
+            }));
             let msg = match result {
-                Ok(()) => ExportMsg::Done(out_path.display().to_string()),
-                Err(e) => ExportMsg::Failed(e),
+                Ok(Ok(())) => ExportMsg::Done(out_path.display().to_string()),
+                Ok(Err(e)) => ExportMsg::Failed(e),
+                Err(_) => ExportMsg::Failed("导出线程异常退出（可能是内存不足）".to_string()),
             };
             let _ = tx.send(msg);
         });
@@ -2936,6 +3959,12 @@ impl ChromaApp {
                     stop = true;
                 }
             }
+        }
+        // 通道断开却没收到完成/失败消息：导出线程没了，别让界面停在「准备导出…」。
+        if disconnected && !stop {
+            self.export_text = "导出失败：后台线程意外退出".to_string();
+            self.status = self.export_text.clone();
+            stop = true;
         }
         if disconnected || stop {
             self.export_rx = None;
@@ -2986,7 +4015,7 @@ impl ChromaApp {
                     ));
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Chroma")
+                        egui::RichText::new("Ycolor")
                             .size(15.0)
                             .color(theme::TEXT)
                             .strong(),
@@ -3035,8 +4064,9 @@ impl ChromaApp {
             });
         let mut changed = false;
         egui::SidePanel::right("params")
-            .exact_width(322.0)
-            .resizable(false)
+            .default_width(322.0)
+            .width_range(260.0..=560.0)
+            .resizable(true)
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -3721,7 +4751,7 @@ impl ChromaApp {
                         egui::RichText::new(format!(
                             "{}　{}",
                             preset.name,
-                            if preset.lr { "LR" } else { "Chroma" }
+                            if preset.lr { "LR" } else { "Ycolor" }
                         ))
                         .size(12.0)
                         .color(theme::TEXT_DIM),
@@ -3748,7 +4778,7 @@ impl ChromaApp {
 
         ui.add_space(14.0);
         ui.label(
-            egui::RichText::new("Chroma 预设（.json）")
+            egui::RichText::new("Ycolor 预设（.json）")
                 .size(13.0)
                 .color(theme::TEXT),
         );
@@ -3782,7 +4812,7 @@ impl ChromaApp {
     fn load_preset(&mut self) -> bool {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("预设文件", &["json", "xmp"])
-            .add_filter("Chroma 预设", &["json"])
+            .add_filter("Ycolor 预设", &["json"])
             .add_filter("Lightroom 预设", &["xmp"])
             .pick_file()
         else {
@@ -3833,7 +4863,7 @@ impl ChromaApp {
             }
         };
         self.adopt_params(params);
-        let kind = if is_xmp { "Lightroom" } else { "Chroma" };
+        let kind = if is_xmp { "Lightroom" } else { "Ycolor" };
         self.status = format!("已载入{kind}预设 {}", path.display());
         true
     }
@@ -3846,8 +4876,8 @@ impl ChromaApp {
     /// 保存内部 JSON 预设（包含蒙版 / 裁切 / LUT 等 Chroma 扩展）。
     fn save_preset(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name("Chroma 预设.json")
-            .add_filter("Chroma 预设", &["json"])
+            .set_file_name("Ycolor 预设.json")
+            .add_filter("Ycolor 预设", &["json"])
             .save_file()
         else {
             return;
@@ -3868,7 +4898,7 @@ impl ChromaApp {
     /// 导出 Lightroom 可直接导入的 `.xmp` 预设。
     fn export_lr_preset(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name("Chroma.xmp")
+            .set_file_name("Ycolor.xmp")
             .add_filter("Lightroom 预设", &["xmp"])
             .save_file()
         else {
@@ -3877,7 +4907,7 @@ impl ChromaApp {
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Chroma".to_string());
+            .unwrap_or_else(|| "Ycolor".to_string());
         let text = chroma_color::preset::to_xmp(&self.params, &name);
         match std::fs::write(&path, text) {
             Ok(()) => self.status = format!("已导出 Lightroom 预设 {}", path.display()),
@@ -3926,13 +4956,79 @@ impl ChromaApp {
         self.audio_started = None;
     }
 
+    /// 音量/静音/变速改动后重新对齐预览音频（下一帧会自动重启）。
+    fn refresh_audio_preview(&mut self) {
+        self.stop_audio();
+        for (_, sink) in self.audio_extra.drain(..) {
+            sink.stop();
+        }
+        self.pending_extra.clear();
+        self.audio_pos = -1.0e9;
+        self.extra_audio_pos = -1.0e9;
+    }
+
+    /// 修改片段速度，并把同轨后续片段整体平移，避免出现空洞或重叠。
+    /// 删除最后一条空轨；优先视频轨，其次音频轨。
+    fn remove_empty_track(&mut self) {
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            if let Ok(index) = self.project.remove_last_empty_track(kind) {
+                self.status = format!("已删除空轨道 #{}", index + 1);
+                self.dirty = true;
+                self.video_tex_key = None;
+                return;
+            }
+        }
+        self.status = "没有可删除的空轨道".to_string();
+    }
+
+    fn set_clip_speed(&mut self, index: usize, speed: f64) {
+        let speed = speed.clamp(0.25, 4.0);
+        let Some(clip) = self.project.clips.get(index) else {
+            return;
+        };
+        if self.project.clip_locked(index) {
+            self.status = "轨道已锁定，先解锁再变速".to_string();
+            return;
+        }
+        if (clip.speed - speed).abs() < 1e-6 {
+            return;
+        }
+        let (old_end, kind, track) = (clip.end_s(), clip.kind, clip.track);
+        let fps = self.project.fps.clamp(1.0, 240.0);
+        let old_end_q = chroma_media::project::snap_to_frame(old_end, fps);
+        self.project.clips[index].speed = speed;
+        let new_end_q =
+            chroma_media::project::snap_to_frame(self.project.clips[index].end_s(), fps);
+        let delta = new_end_q - old_end_q;
+        if delta.abs() > 1e-9 {
+            for (i, c) in self.project.clips.iter_mut().enumerate() {
+                if i != index && c.kind == kind && c.track == track && c.start_s >= old_end - 1e-6 {
+                    c.start_s =
+                        chroma_media::project::snap_to_frame((c.start_s + delta).max(0.0), fps);
+                }
+            }
+        }
+        self.playhead = self
+            .playhead
+            .min(self.project.total_duration())
+            .max(0.0);
+        self.play_stream = None;
+        self.pending_stream = None;
+        self.sharp_frame = None;
+        self.video_tex_key = None;
+        self.playback_scale = 1.0;
+        self.playback_scale_gpu = false;
+        self.refresh_audio_preview();
+        self.status = format!("速度已调整为 {speed}×");
+    }
+
     /// 从片段 `idx` 的 `local` 秒处开始播音频。
     fn start_audio(&mut self, idx: usize, local: f64) {
         self.stop_audio();
         let Some(clip) = self.project.clips.get(idx).cloned() else {
             return;
         };
-        if !clip.has_audio || self.audio_volume <= 0.0 {
+        if !clip.has_audio || clip.muted || clip.volume <= 0.001 || self.audio_volume <= 0.0 {
             return;
         }
         if !self.ensure_audio() {
@@ -3946,16 +5042,20 @@ impl ChromaApp {
             .clips
             .get(last)
             .map_or(clip.out_s, |c| c.out_s);
-        let dur = run_out - (clip.in_s + local);
+        let speed = clip.speed.clamp(0.05, 8.0);
+        // 片段内时间 → 素材时间；输出时长按速度折算。
+        let from = clip.source_time(local);
+        let dur = (run_out - from) / speed;
         if dur <= 0.03 {
             return;
         }
         // 起进程放到后台线程：界面线程只记下「正在起」，下一帧再看有没有就绪。
         let path = PathBuf::from(&clip.path);
-        let from = clip.in_s + local;
+        let volume = clip.volume;
+        let fade = fade_spec_for(&clip, local);
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(FfmpegAudio::open(&path, from, dur));
+            let _ = tx.send(FfmpegAudio::open(&path, from, dur, speed, volume, fade));
         });
         self.pending_audio = Some(PendingAudio { rx, clip: idx });
         self.audio_clip = Some(idx);
@@ -4037,6 +5137,110 @@ impl ChromaApp {
         self.start_audio(idx, local);
     }
 
+    fn stop_extra_audio(&mut self) {
+        for (_, sink) in self.audio_extra.drain(..) {
+            sink.stop();
+        }
+        self.pending_extra.clear();
+        self.extra_audio_pos = self.playhead;
+    }
+
+    /// 起一段独立音频轨：从片段内 `local` 秒开始，按片段变速/音量解码。
+    fn start_extra_audio(&mut self, idx: usize, local: f64) {
+        let Some(clip) = self.project.clips.get(idx).cloned() else {
+            return;
+        };
+        if clip.muted || clip.volume <= 0.001 || self.audio_volume <= 0.0 {
+            return;
+        }
+        let speed = clip.speed.clamp(0.05, 8.0);
+        let from = clip.source_time(local);
+        let dur = (clip.source_span() - (from - clip.in_s)).max(0.0) / speed;
+        if dur <= 0.03 {
+            return;
+        }
+        let path = PathBuf::from(&clip.path);
+        let volume = clip.volume;
+        let fade = fade_spec_for(&clip, local);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(FfmpegAudio::open(&path, from, dur, speed, volume, fade));
+        });
+        self.pending_extra.push((idx, rx));
+    }
+
+    /// 每帧对齐独立音频轨：播放时让所有覆盖播放头的音频片段同时发声。
+    fn sync_extra_audio(&mut self) {
+        // 后台解码好了就接上播放器。
+        let mut ready = Vec::new();
+        for i in (0..self.pending_extra.len()).rev() {
+            match self.pending_extra[i].1.try_recv() {
+                Ok(Ok(audio)) => {
+                    let idx = self.pending_extra[i].0;
+                    self.pending_extra.remove(i);
+                    ready.push((idx, audio));
+                }
+                Ok(Err(e)) => {
+                    self.pending_extra.remove(i);
+                    self.status = format!("音频解码失败：{e}");
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_extra.remove(i);
+                }
+            }
+        }
+        for (idx, audio) in ready {
+            if !self.playing {
+                continue;
+            }
+            let Some(device) = self.audio_handle.as_ref() else {
+                break;
+            };
+            match rodio::Sink::try_new(device) {
+                Ok(sink) => {
+                    sink.set_volume(self.audio_volume);
+                    sink.append(audio);
+                    sink.play();
+                    self.audio_extra.push((idx, sink));
+                }
+                Err(e) => {
+                    self.status = format!("音频输出失败：{e}");
+                    break;
+                }
+            }
+        }
+        for (_, sink) in &self.audio_extra {
+            sink.set_volume(self.audio_volume);
+        }
+
+        let active = self.playing && !self.scrubbing && !self.play_wait_frame;
+        let target: Vec<(usize, f64)> = if active {
+            self.project.audio_clips_at(self.playhead)
+        } else {
+            Vec::new()
+        };
+        let mut desired: Vec<usize> = target.iter().map(|(i, _)| *i).collect();
+        let mut current: Vec<usize> = self
+            .audio_extra
+            .iter()
+            .map(|(i, _)| *i)
+            .chain(self.pending_extra.iter().map(|(i, _)| *i))
+            .collect();
+        desired.sort_unstable();
+        desired.dedup();
+        current.sort_unstable();
+        current.dedup();
+        let jumped = (self.playhead - self.extra_audio_pos).abs() > 0.4;
+        if desired == current && !jumped {
+            return;
+        }
+        self.stop_extra_audio();
+        for (idx, local) in target {
+            self.start_extra_audio(idx, local);
+        }
+    }
+
     // ---------- 撤销 / 重做 ----------
 
     fn snapshot(&self) -> Snapshot {
@@ -4079,7 +5283,11 @@ impl ChromaApp {
         self.play_stream = None;
         self.pending_stream = None;
         self.last_frame_time = None;
-        self.clear_video_preview();
+        // 保留上一帧纹理：撤销后缓存可能还在重建，直接清掉会看到明显的一下黑屏。
+        // 下一帧会用恢复后的工程重新取帧（缓存缺失时旧画面先顶着）。
+        self.video_tex_key = None;
+        self.held_frame = None;
+        self.sharp_frame = None;
         self.scrubbing = false;
         self.playhead = self.playhead.min(self.project.total_duration().max(0.0));
         self.selected = if self.project.clips.is_empty() {
@@ -4191,8 +5399,10 @@ impl ChromaApp {
 
     /// 目标轨道上的时间区间是否空闲（拖动换轨用）。
     fn track_span_free(&self, index: usize, track: usize, start: f64, dur: f64) -> bool {
+        let kind = self.project.clips[index].kind;
         !self.project.clips.iter().enumerate().any(|(i, c)| {
             i != index
+                && c.kind == kind
                 && c.track == track
                 && start < c.end_s() - 1e-4
                 && start + dur > c.start_s + 1e-4
@@ -4201,11 +5411,12 @@ impl ChromaApp {
 
     /// 同轨内把片段推离已有片段，保证不重叠。
     fn clamp_start_on_track(&self, index: usize, track: usize, start: f64, dur: f64) -> f64 {
+        let kind = self.project.clips[index].kind;
         let mut start = start.max(0.0);
         for _ in 0..self.project.clips.len().max(1) {
             let mut moved = false;
             for (i, c) in self.project.clips.iter().enumerate() {
-                if i == index || c.track != track {
+                if i == index || c.track != track || c.kind != kind {
                     continue;
                 }
                 let (s, e) = (c.start_s, c.end_s());
@@ -4242,6 +5453,9 @@ impl ChromaApp {
         if track_w <= 1.0 || index >= self.project.clips.len() {
             return;
         }
+        if self.project.clip_locked(index) {
+            return;
+        }
         let dur = self.project.clips[index].duration();
         let sec_per_px = total / track_w as f64;
         let mut start = ((pointer.x - x0) as f64 * sec_per_px - grab).max(0.0);
@@ -4269,13 +5483,34 @@ impl ChromaApp {
         }
         start = best.max(0.0);
 
-        // 纵向换轨：行号就是目标轨道。
+        // 纵向换轨：底部是 A1/A2 音频轨，上面是 V1..V4 视频轨。
         let row = (((rect.bottom() - pointer.y) / TRACK_ROW_H).floor() as isize)
             .clamp(0, rows as isize - 1) as usize;
+        let audio_rows = self.project.audio_track_count().min(rows);
+        let kind = self.project.clips[index].kind;
+        let target = match kind {
+            MediaKind::Audio if row < audio_rows => Some(row),
+            MediaKind::Video if row >= audio_rows => Some(row - audio_rows),
+            _ => None,
+        };
         let mut track = self.project.clips[index].track;
-        if row != track && self.track_span_free(index, row, start, dur) {
-            track = row;
+        if let Some(t) = target {
+            // 拖到视频区顶部空行：自动补一条新轨再落位。
+            if kind == MediaKind::Video && t >= self.project.video_track_count() {
+                if self.project.add_track(TrackKind::Video).is_some() {
+                    self.dirty = true;
+                }
+            }
+            let track_count = match kind {
+                MediaKind::Audio => self.project.audio_track_count(),
+                MediaKind::Video => self.project.video_track_count(),
+            };
+            if t != track && t < track_count && self.track_span_free(index, t, start, dur) {
+                track = t;
+            }
         }
+        // 拖动落点吸附到项目帧，避免片段起点出现半帧；吸附后再避让一次，防止压到相邻片段。
+        let start = chroma_media::project::snap_to_frame(start, self.project.fps);
         let start = self.clamp_start_on_track(index, track, start, dur);
 
         let clip = &mut self.project.clips[index];
@@ -4283,11 +5518,85 @@ impl ChromaApp {
         clip.track = track;
     }
 
+    /// 视频片段用到的轨道数（从 V1 往上连续占用）。
+    fn used_video_rows(&self) -> usize {
+        self.project
+            .clips
+            .iter()
+            .filter(|c| c.kind == MediaKind::Video)
+            .map(|c| c.track + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 正在拖的是不是视频片段。
+    fn dragging_video(&self) -> bool {
+        self.timeline_drag
+            .as_ref()
+            .and_then(|d| self.project.clips.get(d.index))
+            .map(|c| c.kind == MediaKind::Video)
+            .unwrap_or(false)
+    }
+
+    /// 时间轴当前显示的行数。
+    ///
+    /// 默认只摆出「用到的视频轨 + 一条空轨」，其余空轨先藏起来不占地方；
+    /// 拖动视频片段时，**把指针托到已显示轨道上方** 才展开全部空轨。
+    /// 拖动期间行数固定在开始拖动时的值，避免片段每换一行时间轴就变一次高度。
+    fn timeline_rows_shown(&self) -> usize {
+        let audio = self.project.audio_track_count();
+        let all_video = self.project.video_rows();
+        let compact = if self.drag_base_rows > 0 {
+            self.drag_base_rows.min(all_video)
+        } else {
+            // 至少留一条空轨：把片段往上挪一格时仍有落点。
+            (self.used_video_rows() + 1).clamp(1, all_video)
+        };
+        let video = if self.show_empty_tracks || self.drag_expand {
+            all_video
+        } else {
+            compact
+        };
+        audio + video
+    }
+
     fn timeline_panel(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
 
         let total = self.project.total_duration().max(0.001);
-        let rows = self.project.timeline_rows();
+
+        // 兜底：拖动状态只应该在按住鼠标时存在。万一抬起事件丢了
+        // （切窗口、触控板手势被打断），这里放开，避免片段一直黏在手上。
+        if self.timeline_drag.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.timeline_drag = None;
+        }
+
+        // 拖动视频片段期间固定行数；宁可多一条也不让它边拖边跳。
+        if !self.dragging_video() {
+            self.drag_expand = false;
+            self.drag_base_rows = 0;
+        } else {
+            if self.drag_base_rows == 0 {
+                self.drag_base_rows = (self.used_video_rows() + 1)
+                    .clamp(1, self.project.video_rows());
+            }
+            // 只有指针托到这几行上方，才把空轨露出来。
+            if !self.drag_expand && self.timeline_bottom > 0.0 {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let row = (self.timeline_bottom - p.y) / TRACK_ROW_H;
+                    if row >= (self.project.audio_track_count() + self.drag_base_rows) as f32 {
+                        self.drag_expand = true;
+                    }
+                }
+            }
+        }
+
+        let rows = self.timeline_rows_shown();
+        // 行数一变就换面板 id：高度回到默认值，不会留下上一次的空白。
+        if rows != self.timeline_prev_rows {
+            self.timeline_prev_rows = rows;
+            self.timeline_panel_gen = self.timeline_panel_gen.wrapping_add(1);
+        }
         let frame = egui::Frame::none()
             .fill(theme::RAIL)
             .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
@@ -4297,11 +5606,31 @@ impl ChromaApp {
                 top: 6.0,
                 bottom: 10.0,
             });
-        egui::TopBottomPanel::bottom("timeline")
-            .resizable(false)
-            .exact_height(58.0 + rows as f32 * TRACK_ROW_H + 8.0)
+        // 默认高度刚好放下当前轨道；用户自己拖过就按用户的高度，
+        // 但不会小于内容高度（避免裁掉轨道）。
+        // 72 给工具栏留了两行的余量（窗口窄时按钮会换行）。
+        let auto_h = 72.0 + rows as f32 * TRACK_ROW_H + 8.0;
+        let default_h = self.timeline_user_h.map_or(auto_h, |h| h.max(auto_h));
+        egui::TopBottomPanel::bottom(egui::Id::new(("timeline", self.timeline_panel_gen)))
+            .resizable(true)
+            .default_height(default_h)
+            .height_range(auto_h..=640.0)
             .frame(frame)
             .show(ctx, |ui| {
+                // 这次按下是否落在面板上边缘：只有这种拖动才记成用户高度。
+                let edge_y = ui.max_rect().top() - 7.0;
+                let (press, down) =
+                    ctx.input(|i| (i.pointer.press_origin(), i.pointer.any_down()));
+                if let Some(p) = press {
+                    if down && !self.timeline_edge_drag && (p.y - edge_y).abs() <= 9.0 {
+                        self.timeline_edge_drag = true;
+                    }
+                }
+                if self.timeline_edge_drag && !down {
+                    self.timeline_user_h = Some(self.timeline_last_h.max(auto_h));
+                    self.timeline_edge_drag = false;
+                }
+                self.timeline_last_h = ui.max_rect().height() + 16.0;
                 ui.horizontal_wrapped(|ui| {
                     let playing = self.playing;
                     if tool_icon(ui, "播放 / 暂停", |p, c| {
@@ -4328,7 +5657,6 @@ impl ChromaApp {
                         self.step_frame(1);
                     }
                     if tool_icon(ui, "在播放头分割", |p, c| draw_split(p, c, theme::TEXT_DIM)).clicked()
-                        && self.project.top_clip_at(self.playhead).is_some()
                     {
                         self.split_at_playhead(ctx);
                     }
@@ -4336,6 +5664,55 @@ impl ChromaApp {
                         && self.selected.is_some()
                     {
                         self.delete_selected();
+                    }
+                    ui.separator();
+                    if ui.small_button("+A").on_hover_text("新增音频轨").clicked()
+                        && self.project.add_track(TrackKind::Audio).is_some()
+                    {
+                        self.dirty = true;
+                    }
+                    if ui.small_button("+V").on_hover_text("新增视频轨").clicked()
+                        && self.project.add_track(TrackKind::Video).is_some()
+                    {
+                        // 新轨还是空的，紧凑模式会把它藏起来，先展开让用户看到。
+                        self.show_empty_tracks = true;
+                        self.dirty = true;
+                    }
+                    let expand = self.show_empty_tracks;
+                    if ui
+                        .selectable_label(expand, "空轨")
+                        .on_hover_text("显示所有空视频轨；拖动片段时会自动展开")
+                        .clicked()
+                    {
+                        self.show_empty_tracks = !expand;
+                    }
+                    if ui.small_button("−轨").on_hover_text("删除最后一条空轨").clicked() {
+                        self.remove_empty_track();
+                    }
+                    ui.separator();
+                    if ui
+                        .small_button("复制")
+                        .on_hover_text("Ctrl+C")
+                        .clicked()
+                    {
+                        self.copy_selected();
+                    }
+                    if ui.small_button("粘贴").on_hover_text("Ctrl+V").clicked() {
+                        self.paste_clip();
+                    }
+                    if ui
+                        .small_button("复制一份")
+                        .on_hover_text("Ctrl+D")
+                        .clicked()
+                    {
+                        self.duplicate_selected();
+                    }
+                    if ui
+                        .small_button("波纹删除")
+                        .on_hover_text("Shift+Delete：删除后同轨后续片段前移")
+                        .clicked()
+                    {
+                        self.ripple_delete_selected();
                     }
                     ui.separator();
                     ui.label(
@@ -4359,12 +5736,37 @@ impl ChromaApp {
 
                     // 选中片段的入点 / 出点精调
                     let sel = self.selected.and_then(|i| {
-                        self.project
-                            .clips
-                            .get(i)
-                            .map(|c| (i, c.in_s, c.out_s, c.src_duration))
+                        self.project.clips.get(i).map(|c| {
+                            (
+                                i,
+                                c.in_s,
+                                c.out_s,
+                                c.src_duration,
+                                c.kind,
+                                c.speed,
+                                c.volume,
+                                c.muted,
+                                c.opacity,
+                                c.fade_in_s,
+                                c.fade_out_s,
+                                self.project.clip_locked(i),
+                            )
+                        })
                     });
-                    if let Some((index, mut in_s, mut out_s, src_dur)) = sel {
+                    if let Some((
+                        index,
+                        mut in_s,
+                        mut out_s,
+                        src_dur,
+                        kind,
+                        mut speed,
+                        mut volume,
+                        mut muted,
+                        mut opacity,
+                        mut fade_in,
+                        mut fade_out,
+                        locked,
+                    )) = sel {
                         // 片段长度上限：既不能超过素材本身，也不能撞上同轨后一个片段。
                         let (clip_track, clip_start) = {
                             let c = &self.project.clips[index];
@@ -4376,21 +5778,26 @@ impl ChromaApp {
                             .iter()
                             .enumerate()
                             .filter(|(i, c)| {
-                                *i != index && c.track == clip_track && c.start_s > clip_start + 1e-6
+                                *i != index
+                                    && c.track == clip_track
+                                    && c.kind == kind
+                                    && c.start_s > clip_start + 1e-6
                             })
                             .map(|(_, c)| c.start_s)
                             .fold(f64::INFINITY, f64::min);
                         let max_dur = src_dur.min(next_start - clip_start).max(0.05);
                         ui.separator();
                         ui.label("入点");
-                        let in_resp = ui.add(
+                        let in_resp = ui.add_enabled(
+                            !locked,
                             egui::DragValue::new(&mut in_s)
                                 .speed(0.01)
                                 .range((out_s - max_dur).max(0.0)..=(out_s - 0.05).max(0.0))
                                 .suffix(" s"),
                         );
                         ui.label("出点");
-                        let out_resp = ui.add(
+                        let out_resp = ui.add_enabled(
+                            !locked,
                             egui::DragValue::new(&mut out_s)
                                 .speed(0.01)
                                 .range((in_s + 0.05)..=(in_s + max_dur).min(src_dur))
@@ -4398,8 +5805,14 @@ impl ChromaApp {
                         );
                         if in_resp.changed() || out_resp.changed() {
                             let clip = &mut self.project.clips[index];
-                            clip.out_s = out_s.clamp(clip.in_s + 0.05, src_dur);
-                            clip.in_s = in_s.clamp((clip.out_s - max_dur).max(0.0), (clip.out_s - 0.05).max(0.0));
+                            let fps = clip.fps.clamp(1.0, 240.0);
+                            // 入出点吸附到素材帧，避免裁剪出半帧区间。
+                            let out = chroma_media::project::snap_to_frame(out_s, fps)
+                                .clamp(clip.in_s + 0.05, src_dur);
+                            let inn = chroma_media::project::snap_to_frame(in_s, fps)
+                                .clamp((out - max_dur).max(0.0), (out - 0.05).max(0.0));
+                            clip.in_s = inn;
+                            clip.out_s = out;
                             // 缓存已经覆盖新范围就直接复用，拖动入出点即时生效。
                             let covered = self
                                 .caches
@@ -4411,7 +5824,7 @@ impl ChromaApp {
                                         && clip.out_s <= c.base_in + span + 1e-3
                                 })
                                 .unwrap_or(false);
-                            if !covered {
+                            if !covered && clip.is_video() {
                                 if !self.pending_decode.iter().any(|(i, ..)| *i == index) {
                                     self.pending_decode.push((index, clip.in_s, clip.out_s));
                                 }
@@ -4422,26 +5835,148 @@ impl ChromaApp {
                             self.video_tex_key = None;
                             self.playhead = self.playhead.min(self.project.total_duration());
                         }
+
+                        ui.separator();
+                        ui.label("速度");
+                        ui.add_enabled(
+                            !locked,
+                            egui::DragValue::new(&mut speed)
+                                .speed(0.05)
+                                .range(0.25..=4.0)
+                                .suffix("×"),
+                        );
+                        for preset in [0.5_f64, 1.0, 2.0] {
+                            if !locked && ui.small_button(format!("{preset}×")).clicked() {
+                                speed = preset;
+                            }
+                        }
+                        if (speed - self.project.clips[index].speed).abs() > 1e-6 {
+                            self.set_clip_speed(index, speed);
+                        }
+
+                        ui.separator();
+                        ui.label("音量");
+                        ui.add_enabled(
+                            !locked,
+                            egui::DragValue::new(&mut volume)
+                                .speed(0.02)
+                                .range(0.0..=2.0),
+                        );
+                        let mute_clicked = !locked
+                            && ui
+                                .add_enabled(
+                                    !locked,
+                                    egui::SelectableLabel::new(muted, "静音"),
+                                )
+                                .clicked();
+                        if mute_clicked {
+                            muted = !muted;
+                        }
+                        if mute_clicked || (volume - self.project.clips[index].volume).abs() > 1e-4 {
+                            let c = &mut self.project.clips[index];
+                            c.volume = volume.clamp(0.0, 2.0);
+                            c.muted = muted;
+                            self.refresh_audio_preview();
+                        }
+
+                        // 画面不透明度与淡入淡出：视频看画面，音频听声音，两者共用淡入淡出。
+                        ui.separator();
+                        if kind == MediaKind::Video {
+                            ui.label("不透明度");
+                            let mut percent = opacity * 100.0;
+                            let resp = ui.add_enabled(
+                                !locked,
+                                egui::DragValue::new(&mut percent)
+                                    .speed(1.0)
+                                    .range(0.0..=100.0)
+                                    .suffix("%"),
+                            );
+                            if resp.changed() {
+                                opacity = (percent / 100.0).clamp(0.0, 1.0);
+                                self.project.clips[index].opacity = opacity;
+                                self.preview_layers_key = None;
+                            }
+                        }
+                        let clip_dur = self.project.clips[index].duration();
+                        let max_fade = clip_dur.max(0.0);
+                        ui.label("淡入");
+                        let in_fade_resp = ui.add_enabled(
+                            !locked,
+                            egui::DragValue::new(&mut fade_in)
+                                .speed(0.02)
+                                .range(0.0..=max_fade)
+                                .suffix(" s"),
+                        );
+                        ui.label("淡出");
+                        let out_fade_resp = ui.add_enabled(
+                            !locked,
+                            egui::DragValue::new(&mut fade_out)
+                                .speed(0.02)
+                                .range(0.0..=max_fade)
+                                .suffix(" s"),
+                        );
+                        if in_fade_resp.changed() || out_fade_resp.changed() {
+                            let fps = self.project.fps.clamp(1.0, 240.0);
+                            let mut fin = chroma_media::project::snap_to_frame(fade_in, fps);
+                            let mut fout = chroma_media::project::snap_to_frame(fade_out, fps);
+                            if fin + fout > clip_dur {
+                                if in_fade_resp.changed() {
+                                    fin = (clip_dur - fout).max(0.0);
+                                } else {
+                                    fout = (clip_dur - fin).max(0.0);
+                                }
+                            }
+                            let c = &mut self.project.clips[index];
+                            c.fade_in_s = fin.clamp(0.0, clip_dur);
+                            c.fade_out_s = fout.clamp(0.0, clip_dur);
+                            self.refresh_audio_preview();
+                            self.preview_layers_key = None;
+                        }
+                        if locked {
+                            ui.label(
+                                egui::RichText::new("轨道已锁定")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(214, 176, 96)),
+                            );
+                        }
+                        if kind == MediaKind::Video {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(
+                                    "拖动画面移动 · 滚轮或四角手柄缩放 · 双击复位",
+                                )
+                                    .small()
+                                    .color(egui::Color32::from_gray(150)),
+                            );
+                        }
                     }
                 });
 
                 ui.add_space(6.0);
 
                 // 时间轴条：V1 在最下方，向上可以拖出新轨道。
-                let rows = self.project.timeline_rows();
+                // 面板被拖高时把余量留在轨道上方，轨道始终贴底排列；
+                // 用 max(0) 保证面板不被撑破（工具栏换行时也不会把 V1 顶出去）。
+                let rows = self.timeline_rows_shown();
                 let height = rows as f32 * TRACK_ROW_H + 8.0;
+                let extra = (ui.available_height() - height).max(0.0);
+                if extra > 0.0 {
+                    ui.add_space(extra);
+                }
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), height),
                     egui::Sense::click_and_drag(),
                 );
+                // 记住轨道区底边：下一帧判断拖动时指针有没有托到轨道上方。
+                self.timeline_bottom = rect.bottom();
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(25, 25, 28));
                 // 拖动时间轴时先不重开解码流（每帧重启 ffmpeg 太浪费）。
                 self.scrubbing = resp.dragged();
 
                 // 左侧留出轨道头，右侧是时间轴内容区。
-                let x0 = rect.left() + 50.0;
-                let track_w = (rect.width() - 50.0).max(1.0);
+                let x0 = rect.left() + TRACK_HEAD_W;
+                let track_w = (rect.width() - TRACK_HEAD_W).max(1.0);
                 let time_to_x = |t: f64| x0 + (t / total).clamp(0.0, 1.0) as f32 * track_w;
                 let x_to_time = |x: f32| (((x - x0) / track_w) as f64 * total).clamp(0.0, total);
 
@@ -4463,7 +5998,7 @@ impl ChromaApp {
                 // 轨道头：深一层底色 + 右分隔线，标签压在它上面。
                 let head = egui::Rect::from_min_max(
                     rect.min,
-                    egui::pos2(rect.left() + 46.0, rect.bottom()),
+                    egui::pos2(rect.left() + TRACK_HEAD_W - 2.0, rect.bottom()),
                 );
                 painter.rect_filled(
                     head,
@@ -4477,25 +6012,146 @@ impl ChromaApp {
                 );
                 painter.line_segment(
                     [
-                        egui::pos2(rect.left() + 46.0, rect.top() + 4.0),
-                        egui::pos2(rect.left() + 46.0, rect.bottom() - 4.0),
+                        egui::pos2(rect.left() + TRACK_HEAD_W - 2.0, rect.top() + 4.0),
+                        egui::pos2(rect.left() + TRACK_HEAD_W - 2.0, rect.bottom() - 4.0),
                     ],
                     egui::Stroke::new(1.0_f32, theme::LINE),
                 );
+                let audio_rows = self.project.audio_track_count().min(rows);
                 for row in 0..rows {
                     let y = rect.bottom() - (row + 1) as f32 * TRACK_ROW_H;
-                    let used = self.project.clips.iter().any(|c| c.track == row);
+                    let used = self.project.clips.iter().any(|c| {
+                        let clip_row = if c.is_audio() {
+                            c.track
+                        } else {
+                            audio_rows + c.track
+                        };
+                        clip_row == row
+                    });
+                    let label = if row < audio_rows {
+                        format!("A{}", row + 1)
+                    } else {
+                        format!("V{}", row - audio_rows + 1)
+                    };
                     painter.text(
-                        egui::pos2(rect.left() + 14.0, y + TRACK_ROW_H / 2.0),
+                        egui::pos2(rect.left() + 12.0, y + TRACK_ROW_H / 2.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("V{}", row + 1),
+                        label,
                         egui::FontId::proportional(11.0),
                         if used { theme::TEXT_DIM } else { theme::TEXT_MUTE },
                     );
+
+                    // 轨道开关：音频 M（静音）/ 视频「隐」+ 锁定。
+                    let Some((kind, track)) = self.project.track_at_row(row) else {
+                        continue;
+                    };
+                    let Some(info) = self.project.track_of(kind, track).cloned() else {
+                        continue;
+                    };
+                    let btn = 15.0;
+                    let gap = 5.0;
+                    let cy = y + TRACK_ROW_H / 2.0;
+                    let lock_rect = egui::Rect::from_center_size(
+                        egui::pos2(head.right() - 12.0, cy),
+                        egui::vec2(btn, btn),
+                    );
+                    let flag_rect = egui::Rect::from_center_size(
+                        egui::pos2(lock_rect.left() - gap - btn / 2.0, cy),
+                        egui::vec2(btn, btn),
+                    );
+                    let audio = kind.is_audio();
+                    let flag_on = if audio { info.muted } else { info.hidden };
+                    let flag_text = if audio { "M" } else { "隐" };
+                    let flag_tip = if audio { "静音这条音频轨" } else { "隐藏这条视频轨" };
+                    let amber = egui::Color32::from_rgb(232, 188, 96);
+                    if flag_on {
+                        painter.rect_filled(
+                            flag_rect,
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(232, 188, 96, 36),
+                        );
+                    }
+                    painter.text(
+                        flag_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        flag_text,
+                        egui::FontId::proportional(9.5),
+                        if flag_on { amber } else { theme::TEXT_MUTE },
+                    );
+                    let flag_resp = ui.interact(
+                        flag_rect,
+                        ui.id().with(("track-flag", row)),
+                        egui::Sense::click(),
+                    );
+                    if flag_resp.on_hover_text(flag_tip).clicked() {
+                        if let Some(t) = self.project.track_mut(kind, track) {
+                            if audio {
+                                t.muted = !t.muted;
+                                self.status = format!(
+                                    "{} {}",
+                                    track_name(audio, track),
+                                    if t.muted { "已静音" } else { "已取消静音" }
+                                );
+                            } else {
+                                t.hidden = !t.hidden;
+                                self.status = format!(
+                                    "{} {}",
+                                    track_name(audio, track),
+                                    if t.hidden { "已隐藏" } else { "已显示" }
+                                );
+                            }
+                        }
+                        self.dirty = true;
+                        self.video_tex_key = None;
+                        self.preview_layers_key = None;
+                        self.reset_play_position();
+                        self.refresh_audio_preview();
+                    }
+
+                    if info.locked {
+                        painter.rect_filled(
+                            lock_rect,
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(232, 188, 96, 36),
+                        );
+                    }
+                    painter.text(
+                        lock_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "锁",
+                        egui::FontId::proportional(9.5),
+                        if info.locked { amber } else { theme::TEXT_MUTE },
+                    );
+                    let lock_resp = ui.interact(
+                        lock_rect,
+                        ui.id().with(("track-lock", row)),
+                        egui::Sense::click(),
+                    );
+                    if lock_resp
+                        .on_hover_text("锁定后不能拖动、裁剪或删除片段")
+                        .clicked()
+                    {
+                        let mut locked = false;
+                        if let Some(t) = self.project.track_mut(kind, track) {
+                            t.locked = !t.locked;
+                            locked = t.locked;
+                        }
+                        self.dirty = true;
+                        self.status = format!(
+                            "{} {}",
+                            track_name(audio, track),
+                            if locked { "已锁定" } else { "已解锁" }
+                        );
+                    }
                 }
 
                 for (i, clip) in self.project.clips.iter().enumerate() {
-                    let row = clip.track.min(rows - 1);
+                    let row = if clip.is_audio() {
+                        clip.track
+                    } else {
+                        audio_rows + clip.track
+                    }
+                    .min(rows - 1);
                     let y = rect.bottom() - (row + 1) as f32 * TRACK_ROW_H;
                     let left = time_to_x(clip.start_s);
                     let right = time_to_x(clip.end_s());
@@ -4504,7 +6160,13 @@ impl ChromaApp {
                         egui::vec2((right - left).max(2.0), TRACK_ROW_H - 6.0),
                     );
                     let selected = self.selected == Some(i);
-                    let fill = if selected {
+                    let fill = if clip.is_audio() {
+                        if selected {
+                            egui::Color32::from_rgb(30, 104, 92)
+                        } else {
+                            egui::Color32::from_rgb(34, 58, 56)
+                        }
+                    } else if selected {
                         egui::Color32::from_rgb(35, 74, 143)
                     } else {
                         egui::Color32::from_rgb(45, 45, 52)
@@ -4516,12 +6178,47 @@ impl ChromaApp {
                         egui::Stroke::new(
                             1.0_f32,
                             if selected {
-                                egui::Color32::from_rgb(91, 157, 255)
+                                if clip.is_audio() {
+                                    egui::Color32::from_rgb(94, 214, 186)
+                                } else {
+                                    egui::Color32::from_rgb(91, 157, 255)
+                                }
+                            } else if clip.is_audio() {
+                                egui::Color32::from_rgb(52, 96, 90)
                             } else {
                                 egui::Color32::from_rgb(64, 64, 72)
                             },
                         ),
                     );
+
+                    // 淡入淡出：用一条斜线标出包络，和剪映的片段淡化提示一致。
+                    let dur = clip.duration().max(1e-6);
+                    let fade_in_w =
+                        (clip.fade_in_s.clamp(0.0, dur) / dur) as f32 * bar.width();
+                    let fade_out_w =
+                        (clip.fade_out_s.clamp(0.0, dur) / dur) as f32 * bar.width();
+                    let fade_stroke = egui::Stroke::new(
+                        1.4_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                    );
+                    if fade_in_w > 1.0 {
+                        painter.line_segment(
+                            [
+                                egui::pos2(bar.left(), bar.bottom() - 1.0),
+                                egui::pos2(bar.left() + fade_in_w, bar.top() + 1.0),
+                            ],
+                            fade_stroke,
+                        );
+                    }
+                    if fade_out_w > 1.0 {
+                        painter.line_segment(
+                            [
+                                egui::pos2(bar.right() - fade_out_w, bar.top() + 1.0),
+                                egui::pos2(bar.right(), bar.bottom() - 1.0),
+                            ],
+                            fade_stroke,
+                        );
+                    }
 
                     // 解码进度：底部一条细线
                     if let Some(Some(p)) = self.decode_progress.get(i) {
@@ -4539,7 +6236,15 @@ impl ChromaApp {
                     }
 
                     let name = clip.display_name();
-                    let label = format!("{name}  {:.1}s", clip.duration());
+                    let mut label = format!("{name}  {:.1}s", clip.duration());
+                    if (clip.speed - 1.0).abs() > 0.01 {
+                        label.push_str(&format!("  {:.2}×", clip.speed));
+                    }
+                    if clip.muted {
+                        label.push_str("  静音");
+                    } else if clip.volume < 0.999 {
+                        label.push_str(&format!("  {:.0}%", clip.volume * 100.0));
+                    }
                     painter.text(
                         egui::pos2(bar.left() + 6.0, bar.top() + 7.0),
                         egui::Align2::LEFT_TOP,
@@ -4638,9 +6343,25 @@ impl ChromaApp {
                 ));
 
                 if resp.drag_started() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
+                    // 用按下时的位置判断抓的是哪个片段：拖动真正开始时指针可能
+                    // 已经移出片段边缘（快拖、或者从两行交界处按下），
+                    // 用当前位置会误判成「拖空白处擦洗」。
+                    let press = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or_else(|| resp.interact_pointer_pos())
+                        .filter(|p| p.x >= x0);
+                    if let Some(pos) = press {
                         if let Some(i) =
-                            hit_timeline_clip(&self.project.clips, pos, x0, track_w, total, rect.bottom(), rows)
+                            hit_timeline_clip(
+                                &self.project.clips,
+                                pos,
+                                x0,
+                                track_w,
+                                total,
+                                rect.bottom(),
+                                self.project.audio_track_count(),
+                                rows,
+                            )
                         {
                             self.selected = Some(i);
                             let grab = (x_to_time(pos.x) - self.project.clips[i].start_s).max(0.0);
@@ -4651,26 +6372,41 @@ impl ChromaApp {
                     }
                 }
                 if resp.dragged() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
+                    if let Some(pos) = resp.interact_pointer_pos().filter(|p| p.x >= x0) {
                         if let Some(index) = self.timeline_drag.as_ref().map(|d| d.index) {
                             let grab = self.timeline_drag.as_ref().map(|d| d.grab).unwrap_or(0.0);
                             self.drag_clip_on_timeline(index, grab, pos, rect, x0, track_w, total, rows);
                         } else {
                             // 空白处拖动：擦洗播放头。
-                            self.playhead = x_to_time(pos.x);
+                            self.playhead = chroma_media::project::snap_to_frame(
+                                x_to_time(pos.x),
+                                self.project.fps,
+                            );
                             self.reset_play_position();
                             self.selected = self.project.top_clip_at(self.playhead).map(|(i, _)| i);
                         }
                     }
                 }
                 if resp.clicked() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
+                    if let Some(pos) = resp.interact_pointer_pos().filter(|p| p.x >= x0) {
                         if let Some(i) =
-                            hit_timeline_clip(&self.project.clips, pos, x0, track_w, total, rect.bottom(), rows)
+                            hit_timeline_clip(
+                                &self.project.clips,
+                                pos,
+                                x0,
+                                track_w,
+                                total,
+                                rect.bottom(),
+                                self.project.audio_track_count(),
+                                rows,
+                            )
                         {
                             self.selected = Some(i);
                         } else {
-                            self.playhead = x_to_time(pos.x);
+                            self.playhead = chroma_media::project::snap_to_frame(
+                                x_to_time(pos.x),
+                                self.project.fps,
+                            );
                             self.reset_play_position();
                             self.selected = self.project.top_clip_at(self.playhead).map(|(i, _)| i);
                         }
@@ -4736,6 +6472,203 @@ impl ChromaApp {
     }
 
     /// 中央预览：标题条 + 画面 + 底部播放控制 + 左上角直方图。
+    /// 片段画面在预览画布上的目标矩形：先等比放进画布，再乘缩放与偏移。
+    fn layer_rect(&self, index: usize, canvas: eframe::egui::Rect) -> eframe::egui::Rect {
+        let Some(c) = self.project.clips.get(index) else {
+            return canvas;
+        };
+        let aspect = if c.width > 0 && c.height > 0 {
+            c.width as f32 / c.height as f32
+        } else {
+            canvas.width().max(1.0) / canvas.height().max(1.0)
+        };
+        let base = fit_rect(canvas, aspect);
+        // 与导出端一致：缩放范围 0.1–4.0。
+        let scale = c.scale.clamp(0.1, 4.0) as f32;
+        let center = base.center()
+            + eframe::egui::vec2(
+                c.offset_x as f32 * canvas.width(),
+                c.offset_y as f32 * canvas.height(),
+            );
+        eframe::egui::Rect::from_center_size(center, base.size() * scale)
+    }
+
+    /// 片段在播放头处的有效不透明度（含淡入淡出），用于预览叠加。
+    fn layer_alpha(&self, index: usize) -> u8 {
+        self.project
+            .clips
+            .get(index)
+            .map(|c| {
+                (c.opacity_at(self.playhead - c.start_s).clamp(0.0, 1.0) * 255.0).round()
+                    as u8
+            })
+            .unwrap_or(255)
+    }
+
+    /// 把一帧裸 RGB 调色成 egui 可直接上传的像素（下层轨道预览用）。
+    fn grade_color_image(
+        &mut self,
+        bytes: &[u8],
+        w: usize,
+        h: usize,
+        time: Option<f64>,
+    ) -> eframe::egui::ColorImage {
+        let pipe = self.color_pipeline();
+        let src = pipe.decode(bytes, w, h);
+        let img = render_image(
+            &src,
+            &self.params,
+            &self.gpu,
+            self.use_gpu,
+            time,
+            self.lut.as_ref(),
+        );
+        let mut rgb = Vec::new();
+        pipe.to_rgb8(&img, &mut rgb);
+        eframe::egui::ColorImage {
+            size: [img.width, img.height],
+            pixels: rgb
+                .chunks_exact(3)
+                .map(|p| eframe::egui::Color32::from_rgb(p[0], p[1], p[2]))
+                .collect(),
+        }
+    }
+
+    /// 刷新叠在最上层下面的视频轨纹理。
+    ///
+    /// 播放时限制在约 8fps：每层都要调色 + 上传，跟着 60fps 重算会拖垮播放；
+    /// 暂停拖动播放头时也会在一个刷新周期内跟上。
+    fn refresh_lower_layers(&mut self, ctx: &eframe::egui::Context) {
+        let now = std::time::Instant::now();
+        // 先做频率限制：参数哈希要序列化调色参数，空闲时也不必每帧算。
+        if now.duration_since(self.last_layers_refresh) < std::time::Duration::from_millis(100) {
+            return;
+        }
+        let frame = chroma_media::project::frame_index(self.playhead, self.project.fps);
+        let layers = self.project.active_layers_at(self.playhead);
+        // 最后一层由播放流/缓存主路径负责，这里只画它下面的层。
+        let lower = layers.len().saturating_sub(1);
+
+        // 内容键：播放帧 + 下层片段及其入点/起点/速度 + 调色参数。
+        // 没变化就直接复用上一帧纹理，空闲时完全不占 CPU。
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for layer in &layers[..lower] {
+            layer.clip.hash(&mut hasher);
+            if let Some(c) = self.project.clips.get(layer.clip) {
+                c.in_s.to_bits().hash(&mut hasher);
+                c.start_s.to_bits().hash(&mut hasher);
+                c.speed.to_bits().hash(&mut hasher);
+            }
+        }
+        params_hash(&self.params).hash(&mut hasher);
+        let key = (frame, hasher.finish());
+        self.last_layers_refresh = now;
+        if self.preview_layers_key == Some(key) {
+            return;
+        }
+
+        let mut next = Vec::new();
+        let mut complete = true;
+        for layer in &layers[..lower] {
+            let index = layer.clip;
+            let Some(cache) = self.caches.get(index).and_then(|c| c.clone()) else {
+                // 缓存还在后台解码：下个周期再试，别把「暂时没有」当成最终结果。
+                complete = false;
+                continue;
+            };
+            if cache.frames.is_empty() {
+                complete = false;
+                continue;
+            }
+            let Some(clip) = self.project.clips.get(index) else {
+                continue;
+            };
+            let src = clip.source_time(layer.local);
+            let fi = ((((src - cache.base_in) * cache.fps).floor()).max(0.0) as usize)
+                .min(cache.frames.len() - 1);
+            let gtime = clip.start_s + layer.local;
+            // 下层通常以画中画尺寸出现，降到 720 再调色，避免多层逐帧调色拖慢预览。
+            let mut small: Option<Vec<u8>> = None;
+            let (gw, gh) = if cache.w.max(cache.h) > 720 {
+                let (w, h) =
+                    chroma_media::preview_size(cache.w as u32, cache.h as u32, 720);
+                small = Some(downscale_rgb(
+                    &cache.frames[fi],
+                    cache.w,
+                    cache.h,
+                    w as usize,
+                    h as usize,
+                ));
+                (w as usize, h as usize)
+            } else {
+                (cache.w, cache.h)
+            };
+            let bytes = small.as_deref().unwrap_or(&cache.frames[fi]);
+            let color = self.grade_color_image(bytes, gw, gh, Some(gtime));
+
+            let reuse = self
+                .preview_layers
+                .iter()
+                .find(|t| t.clip == index && t.w == gw && t.h == gh)
+                .map(|t| t.texture.clone());
+            let texture = match reuse {
+                Some(mut tex) => {
+                    tex.set(color, eframe::egui::TextureOptions::LINEAR);
+                    tex
+                }
+                None => ctx.load_texture(
+                    format!("preview-layer-{index}"),
+                    color,
+                    eframe::egui::TextureOptions::LINEAR,
+                ),
+            };
+            next.push(LowerLayerTex {
+                clip: index,
+                texture,
+                w: gw,
+                h: gh,
+            });
+        }
+        self.preview_layers = next;
+        // 只有所有下层纹理都取到了才记内容键；缺缓存时下个周期继续补。
+        if complete {
+            self.preview_layers_key = Some(key);
+        }
+    }
+
+    /// 拖动四角手柄：保持对角不动，按缩放比例更新画面大小与中心偏移。
+    fn apply_handle_drag(&mut self, drag: &HandleDrag, pointer: eframe::egui::Pos2) {
+        let Some(c) = self.project.clips.get_mut(drag.index) else {
+            return;
+        };
+        let fixed = match drag.corner {
+            Corner::TopLeft => drag.start_rect.right_bottom(),
+            Corner::TopRight => drag.start_rect.left_bottom(),
+            Corner::BottomLeft => drag.start_rect.right_top(),
+            Corner::BottomRight => drag.start_rect.left_top(),
+        };
+        let dx = (pointer.x - fixed.x).abs().max(2.0);
+        let dy = (pointer.y - fixed.y).abs().max(2.0);
+        let fx = dx / drag.start_rect.width().max(1.0);
+        let fy = dy / drag.start_rect.height().max(1.0);
+        // 以变化更明显的方向为准，斜拖时不会只放大一半。
+        let factor = if (fx - 1.0).abs() > (fy - 1.0).abs() {
+            fx
+        } else {
+            fy
+        };
+        let new_scale = (drag.start_scale * factor as f64).clamp(0.1, 4.0);
+        let k = (new_scale / drag.start_scale.max(0.1)) as f32;
+        let size = drag.start_rect.size() * k;
+        let sx = if drag.corner.is_right() { 1.0 } else { -1.0 };
+        let sy = if drag.corner.is_bottom() { 1.0 } else { -1.0 };
+        let center = fixed + eframe::egui::vec2(sx * size.x / 2.0, sy * size.y / 2.0);
+        c.scale = new_scale;
+        c.offset_x = ((center.x - drag.canvas.center().x) / drag.canvas.width().max(1.0)) as f64;
+        c.offset_y = ((center.y - drag.canvas.center().y) / drag.canvas.height().max(1.0)) as f64;
+    }
+
     fn preview_panel(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
 
@@ -4744,7 +6677,7 @@ impl ChromaApp {
         } else if self.img_path.is_some() {
             String::new()
         } else {
-            "把视频或图片拖到 Chroma.exe 上，或点左上角 ← 打开素材".to_string()
+            "把视频或图片拖到 Ycolor.exe 上，或点左上角 ← 打开素材".to_string()
         };
 
         egui::CentralPanel::default()
@@ -4762,6 +6695,8 @@ impl ChromaApp {
                     rect.min + egui::vec2(16.0, bar.height() + 12.0),
                     egui::pos2(rect.right() - 16.0, ctrl.top() - 10.0),
                 );
+                // 记下画面区域的实际像素尺寸：下一帧的解码分辨率按它自适应。
+                self.preview_area_px = area.size() * ctx.pixels_per_point();
                 painter.rect_filled(bar, 0.0, theme::HEAD);
                 painter.rect_filled(ctrl, 0.0, theme::HEAD);
                 let line = egui::Stroke::new(1.0_f32, theme::LINE);
@@ -4780,10 +6715,11 @@ impl ChromaApp {
                     line,
                 );
 
-                // 画面
-                // 视频画面优先用显存里的纹理（快速路径），没有再退回 CPU 上传的纹理；
-                // 图片预览只有普通纹理。
-                let tex = if self.has_video() {
+                // 画面：所有可见视频轨按轨道从下到上合成。
+                self.refresh_lower_layers(ctx);
+
+                // 最上层仍走原来的播放流/缓存主路径（GPU 纹理优先，其次 CPU 纹理）。
+                let top_tex = if self.has_video() {
                     self.video_native
                         .map(|(id, w, h)| (id, eframe::egui::vec2(w as f32, h as f32)))
                         .or_else(|| {
@@ -4794,28 +6730,103 @@ impl ChromaApp {
                 } else {
                     self.img_tex.as_ref().map(|t| (t.id(), t.size_vec2()))
                 };
-                match tex {
-                    Some((tex_id, size)) => {
-                        let fit = (area.width() / size.x)
-                            .min(area.height() / size.y)
-                            .max(0.01);
 
-                        // 预览交互：放大后拖动平移、双击复位、Ctrl+滚轮以指针为锚点缩放。
-                        let nav = ui.interact(
-                            area,
-                            ui.id().with("preview-nav"),
-                            egui::Sense::click_and_drag(),
-                        );
-                        if nav.dragged() && self.zoom > 1.0 {
-                            self.pan += nav.drag_delta();
+                // 画布 = 工程输出尺寸等比适配预览区；缩放/偏移换算都以它为基准，
+                // 与导出端「先适配画布再 scale/offset」保持一致。
+                let project_size = egui::vec2(
+                    self.project.width.max(2) as f32,
+                    self.project.height.max(2) as f32,
+                );
+                let fit = (area.width() / project_size.x)
+                    .min(area.height() / project_size.y)
+                    .max(0.001);
+                let canvas_size = project_size * fit * self.zoom;
+                let half = egui::vec2(
+                    ((canvas_size.x - area.width()) * 0.5).max(0.0),
+                    ((canvas_size.y - area.height()) * 0.5).max(0.0),
+                );
+                self.pan.x = self.pan.x.clamp(-half.x, half.x);
+                self.pan.y = self.pan.y.clamp(-half.y, half.y);
+                let canvas = egui::Rect::from_center_size(
+                    area.center() + self.pan,
+                    canvas_size,
+                );
+
+                // 选中的片段只要当前可见就能在预览里调，不再限定必须是顶层。
+                let active = self.project.active_layers_at(self.playhead);
+                let edit_idx = self.selected.filter(|&i| {
+                    self.project
+                        .clips
+                        .get(i)
+                        .map(|c| c.is_video())
+                        .unwrap_or(false)
+                        && active.iter().any(|l| l.clip == i)
+                });
+
+                let nav = ui.interact(
+                    area,
+                    ui.id().with("preview-nav"),
+                    egui::Sense::click_and_drag(),
+                );
+
+                // 四角手柄优先于画面平移：按下时先判断是否落在角点附近。
+                if nav.drag_started() {
+                    self.preview_drag = match (edit_idx, nav.interact_pointer_pos()) {
+                        (Some(idx), Some(pos)) => {
+                            let rect = self.layer_rect(idx, canvas);
+                            corner_at(rect, pos).map(|corner| HandleDrag {
+                                index: idx,
+                                corner,
+                                start_rect: rect,
+                                canvas,
+                                start_scale: self.project.clips[idx].scale,
+                            })
                         }
-                        if nav.double_clicked() {
-                            self.reset_view();
+                        _ => None,
+                    };
+                }
+
+                if nav.dragged() {
+                    if let Some(drag) = self.preview_drag {
+                        if let Some(pos) = nav.interact_pointer_pos() {
+                            self.apply_handle_drag(&drag, pos);
                         }
-                        if nav.hovered() {
-                            let (scroll, ctrl) =
-                                ui.input(|i| (i.raw_scroll_delta.y, i.modifiers.ctrl));
-                            if ctrl && scroll.abs() > 0.01 {
+                    } else if let Some(idx) = edit_idx {
+                        // 未按在角点上：拖动画面本身。
+                        let d = nav.drag_delta();
+                        let c = &mut self.project.clips[idx];
+                        if canvas.width() > 1.0 {
+                            c.offset_x =
+                                (c.offset_x + (d.x / canvas.width()) as f64).clamp(-2.0, 2.0);
+                        }
+                        if canvas.height() > 1.0 {
+                            c.offset_y =
+                                (c.offset_y + (d.y / canvas.height()) as f64).clamp(-2.0, 2.0);
+                        }
+                    } else if self.zoom > 1.0 {
+                        self.pan += nav.drag_delta();
+                    }
+                }
+                if nav.drag_stopped() {
+                    self.preview_drag = None;
+                }
+                if nav.double_clicked() {
+                    if let Some(idx) = edit_idx {
+                        let c = &mut self.project.clips[idx];
+                        c.scale = 1.0;
+                        c.offset_x = 0.0;
+                        c.offset_y = 0.0;
+                    } else {
+                        self.reset_view();
+                    }
+                }
+                if nav.hovered() {
+                    let (scroll, ctrl) =
+                        ui.input(|i| (i.raw_scroll_delta.y, i.modifiers.ctrl));
+                    if scroll.abs() > 0.01 {
+                        if let Some(idx) = edit_idx {
+                            if ctrl {
+                                // Ctrl+滚轮缩放查看器。
                                 let old = self.zoom;
                                 self.zoom =
                                     (self.zoom * (scroll * 0.0035).exp()).clamp(0.1, 8.0);
@@ -4823,65 +6834,146 @@ impl ChromaApp {
                                     let c = area.center() + self.pan;
                                     self.pan += (p - c) * (1.0 - self.zoom / old);
                                 }
+                            } else {
+                                // 普通滚轮直接缩放选中片段，配合四角手柄。
+                                let c = &mut self.project.clips[idx];
+                                c.scale = (c.scale * (scroll * 0.0035).exp() as f64)
+                                    .clamp(0.1, 4.0);
                             }
-                            if self.zoom > 1.0 {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        } else if ctrl {
+                            let old = self.zoom;
+                            self.zoom = (self.zoom * (scroll * 0.0035).exp()).clamp(0.1, 8.0);
+                            if let Some(p) = nav.hover_pos() {
+                                let c = area.center() + self.pan;
+                                self.pan += (p - c) * (1.0 - self.zoom / old);
                             }
                         }
+                    }
+                    let cursor = if self.preview_drag.is_some() {
+                        egui::CursorIcon::Grabbing
+                    } else if let Some(idx) = edit_idx {
+                        match nav
+                            .hover_pos()
+                            .map(|p| corner_at(self.layer_rect(idx, canvas), p))
+                        {
+                            Some(Some(Corner::TopLeft))
+                            | Some(Some(Corner::BottomRight)) => {
+                                egui::CursorIcon::ResizeNwSe
+                            }
+                            Some(Some(Corner::TopRight))
+                            | Some(Some(Corner::BottomLeft)) => {
+                                egui::CursorIcon::ResizeNeSw
+                            }
+                            _ => egui::CursorIcon::Grab,
+                        }
+                    } else if self.zoom > 1.0 {
+                        egui::CursorIcon::Grab
+                    } else {
+                        egui::CursorIcon::Default
+                    };
+                    ui.ctx().set_cursor_icon(cursor);
+                }
 
-                        let scale = fit * self.zoom;
-                        let half = egui::vec2(
-                            ((size.x * scale - area.width()) * 0.5).max(0.0),
-                            ((size.y * scale - area.height()) * 0.5).max(0.0),
-                        );
-                        self.pan.x = self.pan.x.clamp(-half.x, half.x);
-                        self.pan.y = self.pan.y.clamp(-half.y, half.y);
-                        let dst =
-                            egui::Rect::from_center_size(area.center() + self.pan, size * scale);
-                        ui.painter().with_clip_rect(area).image(
-                            tex_id,
+                let uv = egui::Rect::from_min_max(
+                    egui::pos2(0.0, 0.0),
+                    egui::pos2(1.0, 1.0),
+                );
+                // 视频层裁剪到画布内：画面放大/偏移到画布外的部分不应漏到黑边上。
+                let layer_painter = painter.with_clip_rect(canvas.intersect(area));
+                let area_painter = painter.with_clip_rect(area);
+                if self.has_video() {
+                    // 底层轨道 → 最上层。
+                    for layer in &self.preview_layers {
+                        let dst = self.layer_rect(layer.clip, canvas);
+                        let tint =
+                            egui::Color32::from_white_alpha(self.layer_alpha(layer.clip));
+                        layer_painter.image(
+                            layer.texture.id(),
                             dst,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
+                            uv,
+                            tint,
                         );
+                    }
+                    if let (Some((tex_id, _)), Some((idx, _))) =
+                        (top_tex, self.project.top_clip_at(self.playhead))
+                    {
+                        let dst = self.layer_rect(idx, canvas);
+                        let tint = egui::Color32::from_white_alpha(self.layer_alpha(idx));
+                        layer_painter.image(tex_id, dst, uv, tint);
+                    }
+                } else if let Some((tex_id, size)) = top_tex {
+                    // 图片预览保持原来的查看器行为。
+                    let img_fit = (area.width() / size.x)
+                        .min(area.height() / size.y)
+                        .max(0.01);
+                    let dst = egui::Rect::from_center_size(
+                        area.center() + self.pan,
+                        size * img_fit * self.zoom,
+                    );
+                    area_painter.image(tex_id, dst, uv, egui::Color32::WHITE);
+                }
 
-                        // 缩放比例角标（非 100% 时显示）。
-                        if (self.zoom - 1.0).abs() > 0.005 {
-                            let text = format!("{:.0}%", self.zoom * 100.0);
-                            let font = egui::FontId::proportional(11.5);
-                            let galley =
-                                painter.layout_no_wrap(text, font, theme::TEXT_DIM);
-                            let pad = egui::vec2(8.0, 3.0);
-                            let badge = egui::Rect::from_min_size(
-                                egui::pos2(
-                                    area.right() - galley.size().x - pad.x * 2.0 - 10.0,
-                                    area.bottom() - galley.size().y - pad.y * 2.0 - 8.0,
-                                ),
-                                galley.size() + pad * 2.0,
-                            );
-                            painter.rect_filled(
-                                badge,
-                                8.0,
-                                egui::Color32::from_rgba_unmultiplied(8, 8, 8, 190),
-                            );
-                            painter.galley(
-                                badge.center() - galley.size() * 0.5,
-                                galley,
-                                theme::TEXT_DIM,
-                            );
-                        }
+                // 选中片段的四角缩放手柄。
+                if let Some(idx) = edit_idx {
+                    let rect = self.layer_rect(idx, canvas);
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(91, 157, 255)),
+                    );
+                    for p in [
+                        rect.left_top(),
+                        rect.right_top(),
+                        rect.left_bottom(),
+                        rect.right_bottom(),
+                    ] {
+                        let r =
+                            egui::Rect::from_center_size(p, egui::vec2(9.0, 9.0));
+                        painter.rect_filled(r, 2.0, egui::Color32::WHITE);
+                        painter.rect_stroke(
+                            r,
+                            2.0,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(20, 60, 120),
+                            ),
+                        );
                     }
-                    None => {
-                        if !hint.is_empty() {
-                            painter.text(
-                                area.center(),
-                                egui::Align2::CENTER_CENTER,
-                                hint,
-                                egui::FontId::proportional(14.0),
-                                theme::TEXT_MUTE,
-                            );
-                        }
-                    }
+                }
+
+                if top_tex.is_none() && self.preview_layers.is_empty() && !hint.is_empty() {
+                    painter.text(
+                        area.center(),
+                        egui::Align2::CENTER_CENTER,
+                        hint,
+                        egui::FontId::proportional(14.0),
+                        theme::TEXT_MUTE,
+                    );
+                }
+
+                // 查看器缩放角标（非 100% 时显示）。
+                if (self.zoom - 1.0).abs() > 0.005 {
+                    let text = format!("{:.0}%", self.zoom * 100.0);
+                    let font = egui::FontId::proportional(11.5);
+                    let galley = painter.layout_no_wrap(text, font, theme::TEXT_DIM);
+                    let pad = egui::vec2(8.0, 3.0);
+                    let badge = egui::Rect::from_min_size(
+                        egui::pos2(
+                            area.right() - galley.size().x - pad.x * 2.0 - 10.0,
+                            area.bottom() - galley.size().y - pad.y * 2.0 - 8.0,
+                        ),
+                        galley.size() + pad * 2.0,
+                    );
+                    painter.rect_filled(
+                        badge,
+                        8.0,
+                        egui::Color32::from_rgba_unmultiplied(8, 8, 8, 190),
+                    );
+                    painter.galley(
+                        badge.center() - galley.size() * 0.5,
+                        galley,
+                        theme::TEXT_DIM,
+                    );
                 }
 
                 // 左上角直方图
@@ -5324,13 +7416,14 @@ impl eframe::App for ChromaApp {
 
         // 空格播放/暂停，←/→ 逐帧，S 分割，Delete 删除（输入框聚焦时不抢键）。
         if self.has_video() && !ctx.wants_keyboard_input() {
-            let (space, left, right, split, delete) = ctx.input(|i| {
+            let (space, left, right, split, delete, ripple_delete) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Space),
                     i.key_pressed(egui::Key::ArrowLeft),
                     i.key_pressed(egui::Key::ArrowRight),
                     i.key_pressed(egui::Key::S),
-                    i.key_pressed(egui::Key::Delete),
+                    i.key_pressed(egui::Key::Delete) && !i.modifiers.shift,
+                    i.key_pressed(egui::Key::Delete) && i.modifiers.shift,
                 )
             });
             if space {
@@ -5354,7 +7447,9 @@ impl eframe::App for ChromaApp {
             if split {
                 self.split_at_playhead(ctx);
             }
-            if delete {
+            if ripple_delete {
+                self.ripple_delete_selected();
+            } else if delete {
                 self.delete_selected();
             }
         }
@@ -5419,9 +7514,11 @@ impl eframe::App for ChromaApp {
         } else {
             self.play_clock = None;
             self.play_wait_frame = false;
+            self.play_started = None;
         }
 
         self.sync_audio();
+        self.sync_extra_audio();
         self.poll_decode(ctx);
         self.poll_export(ctx);
 
@@ -5432,6 +7529,9 @@ impl eframe::App for ChromaApp {
             let jobs: Vec<(usize, f64, f64)> = std::mem::take(&mut self.pending_decode)
                 .into_iter()
                 .filter(|&(i, in_s, out_s)| {
+                    if !self.project.clips.get(i).map(|c| c.is_video()).unwrap_or(false) {
+                        return false;
+                    }
                     let covered = self
                         .caches
                         .get(i)
@@ -5474,13 +7574,41 @@ impl eframe::App for ChromaApp {
                     if let Some(t) = self.held_frame.as_ref().map(|h| h.time) {
                         self.playhead = t;
                     }
+                    // 播放降过分辨率：暂停后补一张同时间点的高清帧，
+                    // 先原样停住当前画面，后台取到后再替换。
+                    if self.playback_scale < 0.999 {
+                        if let Some(held) = self.held_frame.as_ref() {
+                            let full_w = self
+                                .project
+                                .clips
+                                .get(held.index)
+                                .map(|c| {
+                                    chroma_media::preview_size(
+                                        c.width,
+                                        c.height,
+                                        self.preview_long_edge(),
+                                    )
+                                    .0
+                                })
+                                .unwrap_or(0);
+                            if held.w < full_w as usize {
+                                self.sharp_frame =
+                                    self.spawn_sharp_frame(held.index, held.time);
+                            }
+                        }
+                    }
                 }
                 // 解码流留着不丢：恢复播放时直接接上已经缓冲好的帧，
                 // 不必再等 ffmpeg 重启（一次要 0.4s 以上，剪得碎时更久）。
                 // 预起流（pending）也一样留着：暂停往往就停在片段末尾附近，
                 // 那份流已经预热好了，恢复播放就能立刻用上。
                 self.last_frame_time = None;
-                self.ensure_video_frame(ctx);
+                self.ensure_video_frame(ctx, true);
+                self.poll_sharp_frame(ctx);
+                if self.sharp_frame.is_some() {
+                    // 后台取帧期间保持重绘，到了才能立刻换上。
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
             }
         } else if self.dirty {
             self.dirty = false;
@@ -6698,10 +8826,30 @@ fn render_image(
     time: Option<f64>,
     lut: Option<&chroma_color::lut::Lut>,
 ) -> Image {
+    render_image_with(
+        src,
+        params,
+        gpu,
+        use_gpu,
+        time,
+        lut,
+        chroma_color::pipeline::Quality::Full,
+    )
+}
+
+fn render_image_with(
+    src: &Image,
+    params: &GradeParams,
+    gpu: &Option<Gpu>,
+    use_gpu: bool,
+    time: Option<f64>,
+    lut: Option<&chroma_color::lut::Lut>,
+    quality: chroma_color::pipeline::Quality,
+) -> Image {
     let mut img = chroma_color::geometry::render(src, &params.geometry);
-    // 局部蒙版和锐化/降噪只有 CPU 管线支持，用到时强制走 CPU。
-    let gpu_ok = use_gpu && params.local.is_empty() && chroma_gpu::detail_supported(params);
-    grade_image(&mut img, params, gpu, gpu_ok, time);
+    // 局部蒙版只有 CPU 管线支持（GPU 的 grade 不带逐帧时间窗），用到时强制走 CPU。
+    let gpu_ok = use_gpu && params.local.is_empty();
+    grade_image(&mut img, params, gpu, gpu_ok, time, quality);
     if let Some(lut) = lut {
         chroma_color::lut::apply(&mut img, lut, params.lut.strength);
     }
@@ -6714,6 +8862,7 @@ fn grade_image(
     gpu: &Option<Gpu>,
     use_gpu: bool,
     time: Option<f64>,
+    quality: chroma_color::pipeline::Quality,
 ) {
     if use_gpu {
         if let Some(g) = gpu {
@@ -6723,7 +8872,7 @@ fn grade_image(
             }
         }
     }
-    chroma_color::apply_at(img, params, time);
+    chroma_color::apply_at_quality(img, params, time, quality);
 }
 
 fn upload_texture(

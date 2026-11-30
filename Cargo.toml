@@ -8,6 +8,7 @@ members = [
     "crates/chroma-media",
     "crates/chroma-app",
     "crates/chroma-android",
+    "crates/chroma-setup",
 ]
 
 [workspace.package]

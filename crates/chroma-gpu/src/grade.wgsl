@@ -17,6 +17,11 @@ struct Params {
     lut_size: f32, lut_kind: f32, lut_strength: f32, lut_pad: f32,
     lut_dmin: vec4<f32>, lut_dmax: vec4<f32>,
     bands: array<vec4<f32>, 8>,
+    // 输入色彩空间矩阵（行向量）；FLAG_MATRIX_IN 置位时先解 sRGB 再乘它。
+    mat0: vec4<f32>, mat1: vec4<f32>, mat2: vec4<f32>,
+    // 细节：锐化 / 降噪，与 CPU spatial::sharpen / denoise 同一套参数。
+    ds_amount: f32, ds_radius: f32, ds_detail: f32, ds_masking: f32,
+    dn_luma: f32, dn_color: f32, detail_pad0: f32, detail_pad1: f32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -65,6 +70,8 @@ const FLAG_CURVE: u32 = 4u;
 const FLAG_SRGB_IN: u32 = 8u;
 /// 本帧需要叠加胶片 LUT。
 const FLAG_LUT: u32 = 16u;
+/// 输入空间不是默认 sRGB：先解 sRGB，再乘 P.mat0/1/2 换到线性工作空间。
+const FLAG_MATRIX_IN: u32 = 32u;
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, LUMA);
@@ -383,6 +390,14 @@ fn head_px(gid: vec3<u32>) -> vec3<f32> {
     if ((u32(P.flags) & FLAG_SRGB_IN) != 0u) {
         px = decoded(px);
     }
+    // 非默认输入空间（P3 等）：OCIO 的等价 3×3 色域矩阵。
+    if ((u32(P.flags) & FLAG_MATRIX_IN) != 0u) {
+        px = vec3<f32>(
+            dot(P.mat0.xyz, px),
+            dot(P.mat1.xyz, px),
+            dot(P.mat2.xyz, px)
+        );
+    }
 
     // 1) 线性：白平衡增益 + 曝光
     px = px * vec3<f32>(P.wb_r, P.wb_g, P.wb_b);
@@ -398,34 +413,35 @@ fn head_px(gid: vec3<u32>) -> vec3<f32> {
     return decoded(e);
 }
 
-/// 链路后半段：编码域鲜艳度/饱和度/曲线/HSL/分级/颗粒 → 线性暗角。
-fn tail_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
-    let w = u32(P.width);
-    var e = encoded(lin);
-
+/// 链路中段（编码域）：鲜艳度/饱和度/曲线/HSL/分级。
+/// 细节（降噪→锐化）插在 `mid_px` 之后、`fx_px` 之前，与 CPU 管线同序。
+fn mid_enc(e: vec3<f32>) -> vec3<f32> {
     // 3) 鲜艳度 + 饱和度
-    e = vibrance_op(e, P.vibrance);
-    e = saturation_op(e, P.saturation);
+    var x = vibrance_op(e, P.vibrance);
+    x = saturation_op(x, P.saturation);
 
     // 4) 曲线 → HSL → 颜色分级
     if ((u32(P.flags) & FLAG_CURVE) != 0u) {
-        e = vec3<f32>(lut_sample(0u, e.x), lut_sample(1u, e.y), lut_sample(2u, e.z));
+        x = vec3<f32>(lut_sample(0u, x.x), lut_sample(1u, x.y), lut_sample(2u, x.z));
     }
     if ((u32(P.flags) & FLAG_HSL) != 0u) {
-        e = hsl_adjust_op(e);
+        x = hsl_adjust_op(x);
     }
     if ((u32(P.flags) & FLAG_GRADING) != 0u) {
-        e = grading_op(e);
+        x = grading_op(x);
     }
+    return x;
+}
 
-    // 5) 颗粒
-    e = grain_op(e, gid.x, gid.y);
+fn mid_px(lin: vec3<f32>) -> vec3<f32> {
+    return decoded(mid_enc(encoded(lin)));
+}
 
-    var out = decoded(e);
-
-    // 6) 暗角
+/// 线性域末段：暗角。
+fn vignette_op(out_in: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
+    var out = out_in;
     if (P.vig_amount != 0.0) {
-        let u = (f32(gid.x) + 0.5) / f32(w) * 2.0 - 1.0;
+        let u = (f32(gid.x) + 0.5) / f32(u32(P.width)) * 2.0 - 1.0;
         let v = (f32(gid.y) + 0.5) / f32(u32(P.height)) * 2.0 - 1.0;
         let d = sqrt((u * u + v * v) * 0.5);
         let inner = clamp(P.vig_mid * 0.95, 0.0, 0.95);
@@ -440,8 +456,17 @@ fn tail_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
         }
         out = max(out * k, vec3<f32>(0.0));
     }
-
     return out;
+}
+
+/// 链路末段：编码域颗粒 → 线性暗角（细节生效时执行这一半）。
+fn fx_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
+    return vignette_op(decoded(grain_op(encoded(lin), gid.x, gid.y)), gid);
+}
+
+/// 链路后半段：中段调色 → 颗粒/暗角（无细节效果时一趟走完）。
+fn tail_px(lin: vec3<f32>, gid: vec3<u32>) -> vec3<f32> {
+    return vignette_op(decoded(grain_op(mid_enc(encoded(lin)), gid.x, gid.y)), gid);
 }
 
 /// 单个像素的完整调色链路（无空间类效果时走这一条），返回线性光结果。
@@ -638,6 +663,140 @@ fn stage_tail8(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let lin = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
     let out = encoded(finish_px(tail_px(lin, gid), gid));
+    textureStore(dst8, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(out, 1.0));
+}
+
+/// 中段调色落盘：鲜艳度/饱和度/曲线/HSL/分级写入工作纹理，并更新亮度平面。
+/// 细节（降噪 → 锐化）在这一趟之后处理，顺序与 CPU 管线一致。
+@compute @workgroup_size(8, 8, 1)
+fn stage_mid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let lin = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    let out = mid_px(lin);
+    store_work(gid, out);
+    store_plane(gid, luma(out));
+}
+
+/// 明亮度降噪：3×3 双边滤波（与 CPU `spatial::denoise` 的亮度分支同算法）。
+@compute @workgroup_size(8, 8, 1)
+fn apply_denoise_luma(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let c = textureLoad(plane_a, g, 0).r;
+    let amt = P.dn_luma;
+    let sigma = 0.01 + (amt / 100.0) * 0.18;
+    let strength = min(amt / 100.0, 1.0);
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    var acc = 0.0;
+    var wsum = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let xx = clamp(g.x + dx, 0, i32(P.width) - 1);
+            let yy = clamp(g.y + dy, 0, i32(P.height) - 1);
+            let v = textureLoad(plane_a, vec2<i32>(xx, yy), 0).r;
+            let d = v - c;
+            let wt = exp(-(d * d) * inv2s2);
+            acc = acc + v * wt;
+            wsum = wsum + wt;
+        }
+    }
+    let nl = c + (acc / max(wsum, 1e-6) - c) * strength;
+    let out = scale_px(p, max(nl, 0.0));
+    store_work(gid, out);
+    store_plane(gid, luma(out));
+}
+
+/// 色度降噪第一步：把 (b - 亮度) / (r - 亮度) 写进空闲平面，供后续模糊。
+@compute @workgroup_size(8, 8, 1)
+fn make_cb(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let l = textureLoad(plane_a, g, 0).r;
+    store_plane(gid, p.z - l);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn make_cr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let l = textureLoad(plane_a, g, 0).r;
+    store_plane(gid, p.x - l);
+}
+
+/// 色度降噪收尾：用模糊后的 cb/cr 替换原色度（与 CPU 一致，只动红蓝）。
+@compute @workgroup_size(8, 8, 1)
+fn apply_chroma(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let l = luma(p);
+    let strength = min(P.dn_color / 100.0, 1.0);
+    let old_cb = p.z - l;
+    let old_cr = p.x - l;
+    let cb = textureLoad(plane_a, g, 0).r;
+    let cr = textureLoad(plane_b, g, 0).r;
+    let ncb = old_cb + (cb - old_cb) * strength;
+    let ncr = old_cr + (cr - old_cr) * strength;
+    let out = max(vec3<f32>(l + ncr, p.y, l + ncb), vec3<f32>(0.0));
+    store_work(gid, out);
+    store_plane(gid, luma(out));
+}
+
+/// USM 锐化（与 CPU `spatial::sharpen` 同算法：亮度域、细节增益、蒙版门限）。
+@compute @workgroup_size(8, 8, 1)
+fn apply_sharpen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let g = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p = textureLoad(src, g, 0).rgb;
+    let base = textureLoad(plane_a, g, 0).r;
+    let b = textureLoad(plane_b, g, 0).r;
+    let d = base - b;
+    var gate = 1.0;
+    if (P.ds_masking > 0.0) {
+        let lo = 0.002 + (P.ds_masking / 100.0) * 0.06;
+        let hi = lo + 0.02 + (P.ds_masking / 100.0) * 0.05;
+        gate = sstep(lo, hi, abs(d));
+    }
+    let nl = base + d * (P.ds_amount / 100.0) * (0.6 + 0.8 * (P.ds_detail / 100.0)) * gate;
+    let out = scale_px(p, max(nl, 0.0));
+    store_work(gid, out);
+    store_plane(gid, luma(out));
+}
+
+/// 细节之后的末段：颗粒 → 暗角 → 局部蒙版 → LUT，线性输出。
+@compute @workgroup_size(8, 8, 1)
+fn stage_tail_fx(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let lin = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    let out = finish_px(fx_px(lin, gid), gid);
+    textureStore(dst, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(out, 1.0));
+}
+
+/// 同上，预览快路径输出 8bit。
+@compute @workgroup_size(8, 8, 1)
+fn stage_tail_fx8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!in_bounds(gid)) {
+        return;
+    }
+    let lin = textureLoad(src, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    let out = encoded(finish_px(fx_px(lin, gid), gid));
     textureStore(dst8, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(out, 1.0));
 }
 

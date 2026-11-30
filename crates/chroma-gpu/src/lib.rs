@@ -5,8 +5,8 @@
 //!
 //! 当前覆盖：白平衡（CPU 预乘）、曝光、对比度、高光/阴影/白/黑、
 //! 鲜艳度/饱和度、曲线、HSL、颜色分级、颗粒、暗角、胶片 LUT，
-//! 以及空间类中的纹理/清晰度/去朦胧（多趟模糊，见 `run_spatial`）。
-//! 锐化与降噪仍未上 GPU，`detail_supported` 为假时调用方需回退 CPU。
+//! 空间类中的纹理/清晰度/去朦胧，以及细节类的降噪/锐化，
+//! 后两者都是多趟模糊链路（见 `run_spatial`），与 CPU 管线同序同参数。
 
 use chroma_color::color::wb_gains;
 use chroma_color::curves::CurveSet;
@@ -14,8 +14,10 @@ use chroma_color::lut::Lut;
 use chroma_color::mask::Mask;
 use chroma_color::{ops, GradeParams, Image};
 
-/// shader 中 `struct P` 的逐字节镜像：84 个 f32 = 336 字节。
-const UNIFORM_FLOATS: usize = 84;
+/// shader 中 `struct P` 的逐字节镜像：104 个 f32 = 416 字节。
+const UNIFORM_FLOATS: usize = 104;
+/// 输入色域矩阵在 uniform 里的起始下标（乘 3 行 vec4）。
+const MATRIX_BASE: usize = 84;
 const LUT_N: usize = 4096;
 const LUT_CHANNELS: usize = 4;
 
@@ -30,8 +32,8 @@ const LOCALS_VECS: usize = 1 + MAX_GPU_LOCALS * LOCAL_VECS + MAX_GPU_DABS;
 
 /// 空间类效果每条模糊链的趟数（与 CPU `spatial::blur` 的半径序列一致）。
 const BLUR_PASSES: usize = 6;
-/// 空间类效果的种类数：纹理 / 清晰度 / 去朦胧。
-const SPATIAL_KINDS: usize = 3;
+/// 模糊链的种类数：纹理 / 清晰度 / 去朦胧 / 色度 cb / 色度 cr / 锐化。
+const SPATIAL_KINDS: usize = 6;
 /// 去朦胧直方图的箱数（与 shader 里 HIST_BINS 一致）。
 const HIST_BINS: usize = 16384;
 /// 模糊参数 uniform 每个 dynamic offset 槽的字节数（必须 256 对齐）。
@@ -110,7 +112,7 @@ pub struct Gpu {
     /// 视频预览专用：8bit 输出管线 + 按尺寸复用的纹理/缓冲。
     pipeline8: wgpu::ComputePipeline,
     layout8: wgpu::BindGroupLayout,
-    /// 空间类（纹理/清晰度/去朦胧）多趟链路。
+    /// 空间类（纹理/清晰度/去朦胧）与细节类（降噪/锐化）多趟链路。
     pipeline_head: wgpu::ComputePipeline,
     layout_head: wgpu::BindGroupLayout,
     pipeline_blur: wgpu::ComputePipeline,
@@ -120,31 +122,39 @@ pub struct Gpu {
     pipeline_dehaze: wgpu::ComputePipeline,
     pipeline_dark: wgpu::ComputePipeline,
     layout_apply: wgpu::BindGroupLayout,
+    pipeline_mid: wgpu::ComputePipeline,
+    pipeline_denoise_luma: wgpu::ComputePipeline,
+    pipeline_make_cb: wgpu::ComputePipeline,
+    pipeline_make_cr: wgpu::ComputePipeline,
+    pipeline_chroma: wgpu::ComputePipeline,
+    pipeline_sharpen: wgpu::ComputePipeline,
     pipeline_hist_clear: wgpu::ComputePipeline,
     pipeline_hist_count: wgpu::ComputePipeline,
     pipeline_resolve: wgpu::ComputePipeline,
     layout_hist: wgpu::BindGroupLayout,
     pipeline_tail: wgpu::ComputePipeline,
     pipeline_tail8: wgpu::ComputePipeline,
+    pipeline_tail_fx: wgpu::ComputePipeline,
+    pipeline_tail_fx8: wgpu::ComputePipeline,
     preview: std::sync::Mutex<Option<PreviewSlot>>,
 }
 
-/// 空间类多趟链路的工作纹理与平面，按尺寸复用（预览）或一次性创建（导出）。
+/// 多趟链路的工作纹理与平面，按尺寸复用（预览）或一次性创建（导出）。
 struct SpatialRes {
     size: (u32, u32),
     /// 4 块线性工作纹理的视图（纹理本身由绑定组持有）。
     work_read: [wgpu::TextureView; 4],
     work_write: [wgpu::TextureView; 4],
-    /// 4 块单通道平面：0/1 是亮度（交替），2/3 是模糊乒乓。
-    plane_read: [wgpu::TextureView; 4],
-    plane_write: [wgpu::TextureView; 4],
+    /// 6 块单通道平面：0/1 亮度（交替），2/3 模糊乒乓，4/5 色度降噪专用。
+    plane_read: [wgpu::TextureView; 6],
+    plane_write: [wgpu::TextureView; 6],
     /// 去朦胧的大气光（单个 f32，直方图解算后写入）。
     atm: wgpu::Buffer,
-    /// 18 槽模糊参数（3 类效果 × 6 趟），走 dynamic offset。
+    /// 6 类模糊链 × 6 趟的参数槽，走 dynamic offset。
     blurp: wgpu::Buffer,
     head: wgpu::BindGroup,
-    /// 4 种模糊纹理对：L0→P0、L1→P0、P0→P1、P1→P0。
-    blur: [wgpu::BindGroup; 4],
+    /// 6 种模糊纹理对：P0→P2、P1→P2、P2→P3、P3→P2、P4→P5、P5→P4。
+    blur: [wgpu::BindGroup; 6],
     hist_clear: wgpu::BindGroup,
     hist_resolve: wgpu::BindGroup,
     /// 按亮度平面下标（0/1）预先建好的直方图计数绑定组。
@@ -157,20 +167,28 @@ fn spatial_active(p: &GradeParams) -> bool {
     b.texture != 0.0 || b.clarity != 0.0 || b.dehaze != 0.0
 }
 
-/// 锐化/降噪是否为零。这两项尚未在 GPU 上实现，调用方需回退 CPU。
-pub fn detail_supported(p: &GradeParams) -> bool {
-    p.detail.sharpen_amount == 0.0
-        && p.detail.noise_luminance == 0.0
-        && p.detail.noise_color == 0.0
+/// 本帧是否启用了细节类效果（降噪/锐化）。
+fn detail_active(p: &GradeParams) -> bool {
+    let d = &p.detail;
+    d.noise_luminance > 0.0 || d.noise_color > 0.0 || d.sharpen_amount > 0.0
 }
 
-/// 与 CPU `spatial::enhance` 一致：六趟半径 r,r,0.66r,0.66r,0.44r,0.44r（各自四舍五入）。
-fn blur_radii(short: f32, scale: f32, floor: f32) -> [f32; BLUR_PASSES] {
-    let r = (short * scale).max(floor);
+/// 空间类或细节类任一启用，都要走多趟链路。
+fn chain_active(p: &GradeParams) -> bool {
+    spatial_active(p) || detail_active(p)
+}
+
+/// 与 CPU `spatial::blur` 一致：六趟半径 r,r,0.66r,0.66r,0.44r,0.44r（各自四舍五入）。
+fn blur_radii_from(r: f32) -> [f32; BLUR_PASSES] {
     let a = r.round().max(1.0);
     let b = (r * 0.66).round().max(1.0);
     let c = (r * 0.44).round().max(1.0);
     [a, a, b, b, c, c]
+}
+
+/// 空间类效果的半径随画面短边缩放（与 CPU `spatial::enhance` 一致）。
+fn blur_radii(short: f32, scale: f32, floor: f32) -> [f32; BLUR_PASSES] {
+    blur_radii_from((short * scale).max(floor))
 }
 
 /// 视频预览的一帧资源缓存，避免每帧重新创建纹理和缓冲。
@@ -196,7 +214,9 @@ struct PreviewSlot {
     /// 上一次上传的调色参数：参数没变就不重算 LUT、不重写 uniform。
     /// 播放时参数通常整段不变，这一份缓存省掉每帧的 LUT 构建。
     last_params: Option<GradeParams>,
-    /// 空间类效果的多趟资源；第一次用到纹理/清晰度/去朦胧时才创建。
+    /// 上一次上传的输入色彩空间矩阵（随参数缓存一起判断要不要重写 uniform）。
+    last_matrix: Option<[[f32; 3]; 3]>,
+    /// 多趟链路（空间类/细节类）的资源；第一次用到时才创建。
     spatial: Option<Box<SpatialRes>>,
 }
 
@@ -424,6 +444,8 @@ impl Gpu {
             label: Some("spatial-bgl-apply"),
             entries: &[
                 bgl_uniform(0, false),
+                // 曲线 LUT：中段调色（stage_mid）要用。
+                bgl_storage(1, true),
                 bgl_texture(2),
                 bgl_storage_texture(7, wgpu::TextureFormat::Rgba32Float),
                 bgl_storage_texture(8, wgpu::TextureFormat::R32Float),
@@ -466,6 +488,14 @@ impl Gpu {
         let pipeline_clarity = make_pipeline("spatial-clarity", &layout_apply, "apply_clarity");
         let pipeline_dehaze = make_pipeline("spatial-dehaze", &layout_apply, "apply_dehaze");
         let pipeline_dark = make_pipeline("spatial-dark", &layout_apply, "make_dark");
+        // 细节（降噪/锐化）：前段调色落盘 + 三条模糊链的收尾。
+        let pipeline_mid = make_pipeline("detail-mid", &layout_apply, "stage_mid");
+        let pipeline_denoise_luma =
+            make_pipeline("detail-denoise-luma", &layout_apply, "apply_denoise_luma");
+        let pipeline_make_cb = make_pipeline("detail-make-cb", &layout_apply, "make_cb");
+        let pipeline_make_cr = make_pipeline("detail-make-cr", &layout_apply, "make_cr");
+        let pipeline_chroma = make_pipeline("detail-chroma", &layout_apply, "apply_chroma");
+        let pipeline_sharpen = make_pipeline("detail-sharpen", &layout_apply, "apply_sharpen");
         let pipeline_hist_clear = make_pipeline("spatial-hist-clear", &layout_hist, "hist_clear");
         let pipeline_hist_count = make_pipeline("spatial-hist-count", &layout_hist, "hist_count");
         let pipeline_resolve = make_pipeline("spatial-resolve", &layout_hist, "resolve_atm");
@@ -486,6 +516,23 @@ impl Gpu {
             compilation_options: Default::default(),
             cache: None,
         });
+        // 细节生效时，末段只做颗粒/暗角/蒙版/LUT（中段调色已经落盘）。
+        let pipeline_tail_fx = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("detail-tail"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "stage_tail_fx",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pipeline_tail_fx8 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("detail-tail8"),
+            layout: Some(&pipeline_layout8),
+            module: &shader,
+            entry_point: "stage_tail_fx8",
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         Ok(Self {
             device,
@@ -503,12 +550,20 @@ impl Gpu {
             pipeline_dehaze,
             pipeline_dark,
             layout_apply,
+            pipeline_mid,
+            pipeline_denoise_luma,
+            pipeline_make_cb,
+            pipeline_make_cr,
+            pipeline_chroma,
+            pipeline_sharpen,
             pipeline_hist_clear,
             pipeline_hist_count,
             pipeline_resolve,
             layout_hist,
             pipeline_tail,
             pipeline_tail8,
+            pipeline_tail_fx,
+            pipeline_tail_fx8,
             preview: std::sync::Mutex::new(None),
         })
     }
@@ -538,7 +593,7 @@ impl Gpu {
                 view_formats: &[],
             })
         });
-        let plane: [wgpu::Texture; 4] = std::array::from_fn(|_| {
+        let plane: [wgpu::Texture; 6] = std::array::from_fn(|_| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("spatial-plane"),
                 size: extent,
@@ -553,8 +608,8 @@ impl Gpu {
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let work_read: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&work[i]));
         let work_write: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&work[i]));
-        let plane_read: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&plane[i]));
-        let plane_write: [wgpu::TextureView; 4] = std::array::from_fn(|i| view(&plane[i]));
+        let plane_read: [wgpu::TextureView; 6] = std::array::from_fn(|i| view(&plane[i]));
+        let plane_write: [wgpu::TextureView; 6] = std::array::from_fn(|i| view(&plane[i]));
 
         let hist = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("spatial-hist"),
@@ -598,9 +653,9 @@ impl Gpu {
             ],
         });
 
-        // 4 个纹理对：L0→P0、L1→P0、P0→P1、P1→P0。
-        let pairs = [(0usize, 2usize), (1, 2), (2, 3), (3, 2)];
-        let blur: [wgpu::BindGroup; 4] = std::array::from_fn(|i| {
+        // 6 个纹理对：亮度两条链的入口 + 乒乓 + 色度降噪的 4↔5。
+        let pairs = [(0usize, 2usize), (1, 2), (2, 3), (3, 2), (4, 5), (5, 4)];
+        let blur: [wgpu::BindGroup; 6] = std::array::from_fn(|i| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("spatial-blur"),
                 layout: &self.layout_blur,
@@ -675,6 +730,7 @@ impl Gpu {
         &self,
         res: &SpatialRes,
         uniform: &wgpu::Buffer,
+        lut: &wgpu::Buffer,
         in_work: usize,
         base: usize,
         blur: usize,
@@ -688,6 +744,10 @@ impl Gpu {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lut.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -717,7 +777,8 @@ impl Gpu {
         })
     }
 
-    /// 六趟可分离盒式模糊：从 `src_plane` 出发，结果落在 P1（下标 3）。
+    /// 六趟可分离盒式模糊：从 `src_plane` 出发。
+    /// 亮度链（0/1 入口）结果落在 P3；色度链起点 4 落回 P4，起点 5 落回 P5。
     fn blur_chain(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
@@ -728,22 +789,28 @@ impl Gpu {
         gy: u32,
     ) {
         pass.set_pipeline(&self.pipeline_blur);
-        let mut pair = if src_plane == 0 { 0 } else { 1 };
+        let mut pair = match src_plane {
+            0 => 0,
+            1 => 1,
+            4 => 4,
+            _ => 5,
+        };
         for i in 0..BLUR_PASSES {
             let offset = ((kind * BLUR_PASSES + i) as u32) * BLUR_SLOT;
             pass.set_bind_group(0, &res.blur[pair], &[offset]);
             pass.dispatch_workgroups(gx, gy, 1);
-            pair = if pair <= 1 {
-                2
-            } else if pair == 2 {
-                3
-            } else {
-                2
+            pair = match pair {
+                0 | 1 => 2,
+                2 => 3,
+                3 => 2,
+                4 => 5,
+                _ => 4,
             };
         }
     }
 
-    /// 执行完整的多趟空间链路：head → 纹理/清晰度/去朦胧 → tail。
+    /// 执行完整的多趟链路：head → 纹理/清晰度/去朦胧 →（有细节时）中段调色 →
+    /// 降噪/锐化 → tail。
     #[allow(clippy::too_many_arguments)]
     fn run_spatial(
         &self,
@@ -758,10 +825,16 @@ impl Gpu {
     ) {
         let (w, h) = res.size;
         let short = w.min(h) as f32;
+        let dp = &p.detail;
+        // 色度降噪的模糊半径与 CPU 一致：1.0 + 强度 × 3。
+        let chroma_r = 1.0 + (dp.noise_color / 100.0) * 3.0;
         let radii = [
             blur_radii(short, 0.0016, 1.0),
             blur_radii(short, 0.012, 2.0),
             blur_radii(short, 0.02, 3.0),
+            blur_radii_from(chroma_r),
+            blur_radii_from(chroma_r),
+            blur_radii_from(dp.sharpen_radius.max(0.5)),
         ];
         // 每趟参数占一个 256B 对齐的槽，供 dynamic offset 逐趟取用。
         for (kind, list) in radii.iter().enumerate() {
@@ -794,7 +867,7 @@ impl Gpu {
 
             if t {
                 self.blur_chain(&mut pass, res, 0, 0, gx, gy);
-                let bg = self.spatial_apply(res, uniform, 0, 0, 3, 1, 1);
+                let bg = self.spatial_apply(res, uniform, lut, 0, 0, 3, 1, 1);
                 pass.set_pipeline(&self.pipeline_texture);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
@@ -804,7 +877,7 @@ impl Gpu {
             if c {
                 self.blur_chain(&mut pass, res, 1, cur_luma, gx, gy);
                 let (ow, ol) = if t { (2, 0) } else { (1, 1) };
-                let bg = self.spatial_apply(res, uniform, cur_work, cur_luma, 3, ow, ol);
+                let bg = self.spatial_apply(res, uniform, lut, cur_work, cur_luma, 3, ow, ol);
                 pass.set_pipeline(&self.pipeline_clarity);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
@@ -817,6 +890,7 @@ impl Gpu {
                 let bg = self.spatial_apply(
                     res,
                     uniform,
+                    lut,
                     cur_work,
                     1 - dark,
                     2,
@@ -838,14 +912,98 @@ impl Gpu {
                 pass.set_bind_group(0, &res.hist_resolve, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                let bg = self.spatial_apply(res, uniform, cur_work, cur_luma, 3, 3, 1 - cur_luma);
+                let bg = self.spatial_apply(res, uniform, lut, cur_work, cur_luma, 3, 3, 1 - cur_luma);
                 pass.set_pipeline(&self.pipeline_dehaze);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
                 cur_work = 3;
             }
 
-            // 收尾：后半段调色 + 局部蒙版 + LUT。
+            let denoise_luma = dp.noise_luminance > 0.0;
+            let denoise_color = dp.noise_color > 0.0;
+            let sharpen = dp.sharpen_amount > 0.0;
+            let detail = denoise_luma || denoise_color || sharpen;
+            if detail {
+                // 中段调色（鲜艳度/饱和度/曲线/HSL/分级）先落盘，
+                // 细节插在它之后、颗粒/暗角之前——与 CPU 管线同序。
+                let mid_work = (cur_work + 1) % 4;
+                let mid_plane = 1 - cur_luma;
+                let bg =
+                    self.spatial_apply(res, uniform, lut, cur_work, cur_luma, 2, mid_work, mid_plane);
+                pass.set_pipeline(&self.pipeline_mid);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                cur_work = mid_work;
+                cur_luma = mid_plane;
+
+                if denoise_luma {
+                    let ow = (cur_work + 1) % 4;
+                    let ol = 1 - cur_luma;
+                    let bg = self.spatial_apply(res, uniform, lut, cur_work, cur_luma, 2, ow, ol);
+                    pass.set_pipeline(&self.pipeline_denoise_luma);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                    cur_work = ow;
+                    cur_luma = ol;
+                }
+
+                if denoise_color {
+                    let scratch = (cur_work + 1) % 4;
+                    // cb 写进 P4，走 4↔5 的模糊链，结果仍落回 P4；
+                    // cr 写进空闲的亮度平面，走 0/1→2→3 的链，结果落在 P3。
+                    // 两条链的乒乓平面互不重叠，不会互相覆盖。
+                    let bg = self.spatial_apply(res, uniform, lut, cur_work, cur_luma, 2, scratch, 4);
+                    pass.set_pipeline(&self.pipeline_make_cb);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+
+                    let cr_plane = 1 - cur_luma;
+                    let bg =
+                        self.spatial_apply(res, uniform, lut, cur_work, cur_luma, 2, scratch, cr_plane);
+                    pass.set_pipeline(&self.pipeline_make_cr);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+
+                    self.blur_chain(&mut pass, res, 3, 4, gx, gy);
+                    self.blur_chain(&mut pass, res, 4, cr_plane, gx, gy);
+
+                    let ow = (cur_work + 1) % 4;
+                    let ol = 1 - cur_luma;
+                    let bg = self.spatial_apply(res, uniform, lut, cur_work, 4, 3, ow, ol);
+                    pass.set_pipeline(&self.pipeline_chroma);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                    cur_work = ow;
+                    cur_luma = ol;
+                }
+
+                if sharpen {
+                    // 亮度平面六趟模糊后落在 P3，USM 从 P3 取模糊值。
+                    self.blur_chain(&mut pass, res, 5, cur_luma, gx, gy);
+                    let ow = (cur_work + 1) % 4;
+                    let bg = self.spatial_apply(
+                        res,
+                        uniform,
+                        lut,
+                        cur_work,
+                        cur_luma,
+                        3,
+                        ow,
+                        1 - cur_luma,
+                    );
+                    pass.set_pipeline(&self.pipeline_sharpen);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                    cur_work = ow;
+                }
+            }
+
+            // 收尾：后半段调色 + 局部蒙版 + LUT（细节生效时中段已落盘，只做颗粒/暗角）。
+            let (tail8, tail32) = if detail {
+                (&self.pipeline_tail_fx8, &self.pipeline_tail_fx)
+            } else {
+                (&self.pipeline_tail8, &self.pipeline_tail)
+            };
             let src_view = &res.work_read[cur_work];
             if let Some(dst) = out8 {
                 let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -880,7 +1038,7 @@ impl Gpu {
                         },
                     ],
                 });
-                pass.set_pipeline(&self.pipeline_tail8);
+                pass.set_pipeline(tail8);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
             } else if let Some(dst) = out32 {
@@ -916,7 +1074,7 @@ impl Gpu {
                         },
                     ],
                 });
-                pass.set_pipeline(&self.pipeline_tail);
+                pass.set_pipeline(tail32);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
@@ -931,7 +1089,7 @@ impl Gpu {
             return Ok(Image::new(w, h));
         }
 
-        let uniform = pack_uniforms(p, w, h, None);
+        let uniform = pack_uniforms(p, w, h, None, None);
         let lut = build_lut(p);
 
         // 白平衡增益由 shader 应用（打包在 uniform 里），这里只做 RGBA 展开。
@@ -1036,8 +1194,8 @@ impl Gpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("grade-encoder"),
             });
-        if spatial_active(p) {
-            // 纹理/清晰度/去朦胧：多趟链路自己提交，结果仍写在 dst 里。
+        if chain_active(p) {
+            // 纹理/清晰度/去朦胧/降噪/锐化：多趟链路自己提交，结果仍写在 dst 里。
             let res = self.create_spatial(&src, &uniform_buf, w as u32, h as u32);
             self.run_spatial(
                 &res,
@@ -1147,14 +1305,16 @@ impl Gpu {
         p: &GradeParams,
         time: Option<f64>,
         lut: Option<&Lut>,
+        matrix: Option<&[[f32; 3]; 3]>,
     ) -> Result<Vec<u8>, String> {
-        self.encode_preview(rgb8, w, h, p, time, lut)?;
+        self.encode_preview(rgb8, w, h, p, time, lut, matrix)?;
         self.read_preview(w, h)
     }
 
     /// 视频预览快路径：调色结果留在显存里，返回可以直接采样的纹理。
     ///
     /// 与 [`Self::grade_preview`] 相比少一段回读 CPU 的往返，播放时每帧省几毫秒。
+    /// `matrix` 是输入色彩空间的 OCIO 等价矩阵（默认 sRGB 传 `None`）。
     pub fn grade_preview_texture(
         &self,
         rgb8: &[u8],
@@ -1163,8 +1323,9 @@ impl Gpu {
         p: &GradeParams,
         time: Option<f64>,
         lut: Option<&Lut>,
+        matrix: Option<&[[f32; 3]; 3]>,
     ) -> Result<std::sync::Arc<wgpu::Texture>, String> {
-        self.encode_preview(rgb8, w, h, p, time, lut)
+        self.encode_preview(rgb8, w, h, p, time, lut, matrix)
     }
 
     /// 把预览纹理拷回 CPU（暂停时算直方图用）。
@@ -1245,6 +1406,7 @@ impl Gpu {
         p: &GradeParams,
         time: Option<f64>,
         lut: Option<&Lut>,
+        matrix: Option<&[[f32; 3]; 3]>,
     ) -> Result<std::sync::Arc<wgpu::Texture>, String> {
         let need = w * h * 3;
         if w == 0 || h == 0 || rgb8.len() < need {
@@ -1317,8 +1479,9 @@ impl Gpu {
         // 播放中这些通常整段不变，这里一次都不跑。
         let lut_rev = lut.map(|l| l.revision);
         let lut_changed = s.last_lut != lut_rev;
-        if s.last_params.as_ref() != Some(p) || lut_changed {
-            let mut uni = pack_uniforms(p, w, h, lut.map(|l| (l, p.lut.strength)));
+        let matrix_changed = s.last_matrix.as_ref() != matrix;
+        if s.last_params.as_ref() != Some(p) || lut_changed || matrix_changed {
+            let mut uni = pack_uniforms(p, w, h, lut.map(|l| (l, p.lut.strength)), matrix);
             // FLAG_SRGB_IN：告诉 shader 输入是 8bit sRGB 原值。
             uni[34] += 8.0;
             self.queue
@@ -1327,6 +1490,7 @@ impl Gpu {
             self.queue
                 .write_buffer(&s.lut, 0, bytemuck::cast_slice(&curve));
             s.last_params = Some(p.clone());
+            s.last_matrix = matrix.copied();
         }
         if lut_changed {
             if let Some(l) = lut {
@@ -1353,8 +1517,8 @@ impl Gpu {
         self.queue
             .write_buffer(&s.locals, 0, bytemuck::cast_slice(&locals));
 
-        // 纹理/清晰度/去朦胧走多趟链路；其余参数仍在同一趟 shader 里完成。
-        if spatial_active(p) {
+        // 空间类与细节类走多趟链路；其余参数仍在同一趟 shader 里完成。
+        if chain_active(p) {
             if s.spatial.as_ref().map(|r| r.size) != Some((wu, hu)) {
                 let res = self.create_spatial(&s.src, &s.uniform, wu, hu);
                 s.spatial = Some(Box::new(res));
@@ -1470,6 +1634,7 @@ impl Gpu {
             padded,
             rgba: Vec::new(),
             last_params: None,
+            last_matrix: None,
             spatial: None,
         }
     }
@@ -1623,12 +1788,13 @@ fn pack_locals(p: &GradeParams, time: Option<f64>) -> Vec<f32> {
     data
 }
 
-/// 把参数打包成 `struct P` 的 84 个 f32。
+/// 把参数打包成 `struct P` 的 96 个 f32。
 fn pack_uniforms(
     p: &GradeParams,
     w: usize,
     h: usize,
     lut: Option<(&Lut, f32)>,
+    matrix: Option<&[[f32; 3]; 3]>,
 ) -> [f32; UNIFORM_FLOATS] {
     let b = &p.basic;
     let fx = &p.effects;
@@ -1705,6 +1871,25 @@ fn pack_uniforms(
         v[o + 1] = band.saturation;
         v[o + 2] = band.luminance;
     }
+
+    // 输入色彩空间矩阵：非默认输入（P3 等）时由 OCIO 探测得到，
+    // shader 在解完 sRGB 之后立刻乘上去，与 CPU 的 OCIO 解码一致。
+    if let Some(m) = matrix {
+        for row in 0..3 {
+            let o = MATRIX_BASE + row * 4;
+            v[o..o + 3].copy_from_slice(&m[row]);
+        }
+        v[34] += 32.0;
+    }
+
+    // 细节类参数（锐化 / 降噪），排在矩阵之后。
+    let d = &p.detail;
+    v[96] = d.sharpen_amount;
+    v[97] = d.sharpen_radius;
+    v[98] = d.sharpen_detail;
+    v[99] = d.sharpen_masking;
+    v[100] = d.noise_luminance;
+    v[101] = d.noise_color;
 
     v
 }

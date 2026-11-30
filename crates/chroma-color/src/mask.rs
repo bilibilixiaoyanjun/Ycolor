@@ -91,6 +91,12 @@ impl Mask {
         }
     }
 
+    /// 为逐像素采样做准备：径向蒙版的旋转三角函数等只算一次，
+    /// 避免每帧、每个像素重复 `sin_cos`（720p 径向蒙版能省几十毫秒）。
+    pub fn sampler(&self, aspect: f32) -> MaskSampler<'_> {
+        MaskSampler::new(self, aspect)
+    }
+
     /// 在归一化坐标 (u, v) 处求覆盖度。aspect = width / height。
     pub fn alpha_at(&self, u: f32, v: f32, aspect: f32) -> f32 {
         let a = self.raw_alpha(u, v, aspect).clamp(0.0, 1.0);
@@ -137,6 +143,120 @@ impl Mask {
                 let mut acc = 0.0f32;
                 for d in dabs {
                     let dd = (((u - d.x) * aspect).powi(2) + (v - d.y).powi(2)).sqrt();
+                    let r = d.radius.max(1e-4);
+                    let cov = 1.0 - smoothstep(r * 0.5, r, dd);
+                    let c = cov * d.flow.clamp(0.0, 1.0);
+                    if d.erase {
+                        acc *= 1.0 - c;
+                    } else {
+                        acc = acc.max(c);
+                    }
+                }
+                acc
+            }
+            Mask::Raster {
+                width,
+                height,
+                alpha,
+                ..
+            } => sample_bilinear(alpha, *width, *height, u, v),
+        }
+    }
+}
+
+/// 预计算过的蒙版采样器：逐像素调用时不再重复三角函数等常量。
+pub struct MaskSampler<'a> {
+    mask: &'a Mask,
+    aspect: f32,
+    // 径向
+    rx: f32,
+    ry: f32,
+    sin: f32,
+    cos: f32,
+    k: f32,
+    // 线性
+    dx: f32,
+    dy: f32,
+    len2: f32,
+}
+
+impl<'a> MaskSampler<'a> {
+    fn new(mask: &'a Mask, aspect: f32) -> Self {
+        let mut s = Self {
+            mask,
+            aspect,
+            rx: 1.0,
+            ry: 1.0,
+            sin: 0.0,
+            cos: 1.0,
+            k: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            len2: 0.0,
+        };
+        match mask {
+            Mask::Linear { x0, y0, x1, y1, .. } => {
+                s.dx = x1 - x0;
+                s.dy = y1 - y0;
+                s.len2 = s.dx * s.dx + s.dy * s.dy;
+            }
+            Mask::Radial {
+                rx,
+                ry,
+                angle_deg,
+                ..
+            } => {
+                s.rx = rx.max(1e-4);
+                s.ry = ry.max(1e-4);
+                let th = -angle_deg.to_radians();
+                let (sin, cos) = th.sin_cos();
+                s.sin = sin;
+                s.cos = cos;
+                s.k = (s.ry / aspect).max(1e-4);
+            }
+            _ => {}
+        }
+        s
+    }
+
+    /// 覆盖度（已处理反向）。
+    #[inline]
+    pub fn alpha(&self, u: f32, v: f32) -> f32 {
+        let a = self.raw(u, v).clamp(0.0, 1.0);
+        if self.mask.invert() {
+            1.0 - a
+        } else {
+            a
+        }
+    }
+
+    fn raw(&self, u: f32, v: f32) -> f32 {
+        match self.mask {
+            Mask::Linear { x0, y0, .. } => {
+                if self.len2 < 1e-9 {
+                    return 1.0;
+                }
+                let t = ((u - x0) * self.dx + (v - y0) * self.dy) / self.len2;
+                smoothstep(0.0, 1.0, t)
+            }
+            Mask::Radial {
+                cx,
+                cy,
+                feather,
+                ..
+            } => {
+                let dx = (u - cx) / self.rx;
+                let dy = (v - cy) / self.ry;
+                let lx = dx * self.cos - dy * self.sin * self.k;
+                let ly = dx * self.sin + dy * self.cos * self.k;
+                let d = (lx * lx + ly * ly).sqrt();
+                let f = feather.clamp(0.0, 0.999);
+                1.0 - smoothstep(1.0 - f, 1.0, d)
+            }
+            Mask::Brush { dabs, .. } => {
+                let mut acc = 0.0f32;
+                for d in dabs {
+                    let dd = (((u - d.x) * self.aspect).powi(2) + (v - d.y).powi(2)).sqrt();
                     let r = d.radius.max(1e-4);
                     let cov = 1.0 - smoothstep(r * 0.5, r, dd);
                     let c = cov * d.flow.clamp(0.0, 1.0);

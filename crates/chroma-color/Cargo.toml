@@ -7,6 +7,9 @@ description = "Lightroom-style color grading core shared by Windows and Android 
 
 [dependencies]
 serde = { workspace = true }
+# 全局线程池：逐行并行如果每次 pass 都新建线程，1080p 一帧几十个 pass
+# 会产生数百次线程创建，播放时开销比计算本身还大。
+rayon = "1.10"
 # 开源色彩管理（OpenColorIO 的纯 Rust 实现），内置 ACES 配置，无 C++/系统库依赖。
 ocio = { package = "opencolorio-rs", version = "1.1.0" }
 
