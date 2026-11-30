@@ -2,7 +2,7 @@
 
 Windows 桌面剪辑 + 调色应用：多轨时间轴、GPU 预览、面向视频的完整导出规格。Rust 实现，预览与导出共用同一套色彩管线。
 
-仓库：<https://github.com/bilibilixiaoyanjun/ycolor>
+仓库：<https://github.com/bilibilixiaoyanjun/Ycolor>
 
 ## 功能概览
 
