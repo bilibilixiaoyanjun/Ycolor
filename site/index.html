@@ -3,8 +3,11 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Chroma 剪辑 · 为色彩准确而生的桌面剪辑器</title>
-<meta name="description" content="Chroma 剪辑是一款 Windows 桌面视频剪辑应用：多轨时间轴 + 达芬奇级色彩管理，基于 Rust 与 wgpu，预览与导出共用同一套色彩管线。" />
+<title>Ycolor · 为色彩准确而生的桌面剪辑器</title>
+<meta name="description" content="Ycolor 是一款 Windows 桌面视频剪辑应用：多轨时间轴 + 达芬奇级色彩管理，基于 Rust 与 wgpu，预览与导出共用同一套色彩管线。" />
+<link rel="icon" href="favicon.ico" sizes="any" />
+<link rel="apple-touch-icon" href="icon.png" />
+<meta property="og:image" content="icon.png" />
 <style>
   :root {
     --bg: #08090c;
@@ -103,9 +106,19 @@
   .brand-mark {
     width: 26px;
     height: 26px;
-    border-radius: 9px;
-    background: conic-gradient(from 210deg, #6ee7c8, #7aa2ff, #f0a868, #ff8b7a, #6ee7c8);
-    box-shadow: 0 0 18px rgba(110, 231, 200, 0.25);
+    border-radius: 8px;
+    object-fit: cover;
+    display: block;
+    box-shadow: 0 0 18px rgba(240, 168, 104, 0.22);
+  }
+  .hero-icon {
+    width: 76px;
+    height: 76px;
+    border-radius: 20px;
+    display: block;
+    object-fit: cover;
+    margin-bottom: 22px;
+    box-shadow: 0 14px 40px rgba(240, 168, 104, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.06);
   }
   .brand small {
     color: var(--dim);
@@ -446,6 +459,81 @@
   td.own strong { color: var(--accent); }
   td { color: var(--mute); }
 
+  /* ---------- 项目背景 ---------- */
+  .story {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 26px;
+    align-items: start;
+  }
+  .story-main p {
+    margin: 0 0 16px;
+    font-size: 15px;
+    color: var(--mute);
+  }
+  .story-main p:last-child { margin-bottom: 0; }
+  .story-main strong { color: var(--text); font-weight: 600; }
+  .story-main em {
+    font-style: normal;
+    color: var(--text);
+    border-bottom: 1px solid rgba(110, 231, 200, 0.4);
+    padding-bottom: 1px;
+  }
+  .story-quote {
+    margin: 22px 0 0;
+    padding: 18px 20px;
+    border-left: 2px solid var(--accent);
+    background: rgba(110, 231, 200, 0.04);
+    border-radius: 0 10px 10px 0;
+    font-size: 14px;
+    color: var(--text);
+    line-height: 1.7;
+  }
+  .timeline {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    padding: 24px 22px;
+  }
+  .timeline h3 {
+    font-size: 12px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--dim);
+    margin: 0 0 16px;
+    font-weight: 600;
+  }
+  .tl-item {
+    position: relative;
+    padding: 0 0 18px 22px;
+    border-left: 1px solid var(--line);
+  }
+  .tl-item:last-child { padding-bottom: 0; border-left-color: transparent; }
+  .tl-item::before {
+    content: "";
+    position: absolute;
+    left: -4.5px;
+    top: 6px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--bg);
+    border: 1.5px solid var(--dim);
+  }
+  .tl-item.done::before { border-color: var(--accent); background: var(--accent); }
+  .tl-item.now::before {
+    border-color: var(--accent-2);
+    background: var(--accent-2);
+    box-shadow: 0 0 0 4px rgba(240, 168, 104, 0.14);
+  }
+  .tl-item b {
+    display: block;
+    font-size: 13.5px;
+    color: var(--text);
+    margin-bottom: 3px;
+  }
+  .tl-item span { font-size: 12.5px; color: var(--dim); line-height: 1.55; display: block; }
+
   /* ---------- 场景 ---------- */
   .scene {
     border: 1px solid var(--line);
@@ -569,6 +657,8 @@
   }
   .foot-grid b { color: var(--mute); display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; }
   .foot-grid span { display: block; line-height: 1.8; }
+  footer a { color: var(--mute); text-decoration: none; transition: color 0.2s; }
+  footer a:hover { color: var(--accent); }
 
   /* ---------- 滚动入场 ---------- */
   .reveal {
@@ -589,6 +679,7 @@
     .pipeline { grid-template-columns: repeat(3, 1fr); }
     .step::after { display: none; }
     .road { grid-template-columns: repeat(2, 1fr); }
+    .story { grid-template-columns: 1fr; }
     nav.links { display: none; }
   }
   @media (max-width: 680px) {
@@ -607,19 +698,22 @@
 <header class="nav">
   <div class="nav-inner">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true"></span>
-      Chroma 剪辑 <small>Windows 桌面端</small>
+      <img class="brand-mark" src="icon.png" alt="Ycolor 图标" width="26" height="26" />
+      Ycolor <small>开源 · Windows 桌面端</small>
     </div>
     <nav class="links">
       <a href="#features">功能</a>
+      <a href="#story">背景</a>
       <a href="#pipeline">色彩管线</a>
       <a href="#specs">导出规格</a>
       <a href="#pros">优势</a>
       <a href="#cons">局限</a>
       <a href="#scenes">场景</a>
       <a href="#fit">适合谁</a>
+      <a href="#get">下载</a>
+      <a href="https://github.com/bilibilixiaoyanjun/Ycolor" target="_blank" rel="noopener">GitHub</a>
     </nav>
-    <a class="nav-cta" href="#verdict">一页看懂</a>
+    <a class="nav-cta" href="https://github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe">下载 Windows 版</a>
   </div>
 </header>
 
@@ -627,23 +721,97 @@
 
   <!-- 首屏 -->
   <section class="hero">
+    <img class="hero-icon" src="icon.png" alt="Ycolor 应用图标" width="76" height="76" />
     <span class="kicker">Rust · egui · wgpu · OpenColorIO</span>
     <h1>把色彩准确，<br /><span class="grad">做成剪辑器的第一性原理</span></h1>
     <p class="lede">
-      Chroma 剪辑是一款 Windows 桌面视频剪辑应用。它不追求把所有功能塞进时间轴，而是专注一件事：
+      Ycolor 是一款 Windows 桌面视频剪辑应用。它不追求把所有功能塞进时间轴，而是专注一件事：
       <strong>让预览里看到的颜色，就是导出后的颜色</strong>。多轨剪辑 + 达芬奇式调色面板，
       从解码到编码共用同一条色彩管线，导出时按所选色彩空间做真实色域转换并写入元数据。
     </p>
     <div class="hero-actions">
-      <a class="btn primary" href="#verdict">看优势与局限 →</a>
+      <a class="btn primary" href="https://github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe">下载 Windows 版 ↓</a>
+      <a class="btn ghost" href="https://github.com/bilibilixiaoyanjun/Ycolor" target="_blank" rel="noopener">GitHub 开源仓库</a>
       <a class="btn ghost" href="#specs">查看导出规格</a>
     </div>
 
     <div class="stat-row">
-      <div class="stat"><b>4 + 2</b><span>视频轨 / 音频轨</span></div>
+      <div class="stat"><b>8 + 8</b><span>视频轨 / 音频轨上限</span></div>
       <div class="stat"><b>32F</b><span>线性工作精度（无 8 位带隙）</span></div>
       <div class="stat"><b>10-bit</b><span>4:2:0 / 4:2:2 / 4:4:4 可选</span></div>
       <div class="stat"><b>3 空间</b><span>Rec.709 / P3-D65 / Rec.2020</span></div>
+    </div>
+  </section>
+
+  <!-- 项目背景 -->
+  <section id="story">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Background</span>
+      <h2>为什么会有 Ycolor</h2>
+      <p>它不是一个「功能更多」的剪辑器，而是从一个具体的、反复发生的问题出发做的取舍。</p>
+    </div>
+
+    <div class="story">
+      <div class="story-main reveal">
+        <p>
+          做视频的人常遇到两难：<strong>消费级剪辑器上手快</strong>，但调色本质上是滤镜加滑块，
+          压暗部、拉高光时画面容易断层，导出后颜色又和预览对不上；
+          <strong>专业调色软件能力强</strong>，可节点、色彩管理、工程配置的学习成本，足以劝退只是想把颜色调对的人。
+        </p>
+        <p>
+          Ycolor 的起点就是把这个缝补上：做一个<em>操作像剪辑软件、色彩像调色软件</em>的桌面工具。
+          项目早期叫 Chroma，后更名为 Ycolor；旧工程目录会自动迁移过来，已有项目不会丢。
+          所以它从第一天起就把色彩当成<strong>管线问题</strong>而不是滤镜问题——
+          解码后进入线性工作空间、32 位浮点中间纹理、预览与导出共用同一套调色语义，
+          导出时显式写入色彩标记。功能可以后补，管线地基不能返工。
+        </p>
+        <p>
+          真正做下去之后，判断也变过。主流剪辑器很快补齐了色轮、LUT 这些「看起来专业」的功能，
+          单纯比功能清单已经没有意义。于是项目把范围收窄、也说得更清楚：
+          <strong>不比模板和特效数量，比颜色是否准确、输出规格是否可信、操作是否还保持简单。</strong>
+          视觉包装暂时交给别的工具，颜色这一段落在自己手里。
+        </p>
+        <p>
+          现在它以一个开源项目的形式发布：Windows 安装包可以直接下载，源码、Issue 与版本记录都在 GitHub。
+          调色面板、OpenColorIO 色彩管理、导出规格（ProRes 422 HQ / 10 位 4:2:2 与 4:4:4 / 三种色彩空间）已经落地，
+          下一步是波形与矢量示波器、伪色，以及多级调色结构。
+        </p>
+        <p class="story-quote">
+          「先调对，再剪好」——这个顺序决定了 Ycolor 把工程预算花在哪里。
+        </p>
+      </div>
+
+      <aside class="timeline reveal">
+        <h3>项目脉络</h3>
+        <div class="tl-item done">
+          <b>起点</b>
+          <span>想做一个「操作简单、调色强大」的桌面剪辑器</span>
+        </div>
+        <div class="tl-item done">
+          <b>先立管线</b>
+          <span>线性合成、OpenColorIO、预览与导出共用一套语义</span>
+        </div>
+        <div class="tl-item done">
+          <b>做成能用的工具</b>
+          <span>多轨剪辑、调色面板、蒙版与预设、硬件编码</span>
+        </div>
+        <div class="tl-item done">
+          <b>调整定位</b>
+          <span>不比功能数量，专注色彩准确与输出画质</span>
+        </div>
+        <div class="tl-item done">
+          <b>更名与发行</b>
+          <span>项目更名为 Ycolor，图标、安装包与仓库同步更新</span>
+        </div>
+        <div class="tl-item now">
+          <b>现在</b>
+          <span>开源发布；导出规格与色彩标签落地，安装包可直接下载</span>
+        </div>
+        <div class="tl-item">
+          <b>下一步</b>
+          <span>示波器、伪色与多级调色</span>
+        </div>
+      </aside>
     </div>
   </section>
 
@@ -658,7 +826,7 @@
     <div class="grid g3">
       <article class="card reveal">
         <h3><span class="icon">◧</span>多轨时间轴</h3>
-        <p>4 条视频轨 + 2 条音频轨，拖动、裁切、分割、删除、换轨；吸附到素材帧，操作以帧为单位对齐。</p>
+        <p>视频轨与音频轨可动态增删（默认 2 + 2，上限 8 + 8），拖动、裁切、分割、删除、换轨；吸附到素材帧，操作以帧为单位对齐。</p>
       </article>
 
       <article class="card reveal">
@@ -798,7 +966,7 @@
         <div class="num">01</div>
         <div>
           <h3>色彩准确优先，而不是滤镜优先</h3>
-          <p>很多消费级剪辑器的调色是「在 8 位 sRGB 上叠效果」，高光一压就断层。Chroma 把合成放在线性光空间、中间纹理用 32 位浮点，压暗部、拉高光、做大幅色偏时不会先丢精度。</p>
+          <p>很多消费级剪辑器的调色是「在 8 位 sRGB 上叠效果」，高光一压就断层。Ycolor 把合成放在线性光空间、中间纹理用 32 位浮点，压暗部、拉高光、做大幅色偏时不会先丢精度。</p>
         </div>
       </div>
 
@@ -830,7 +998,7 @@
         <div class="num">05</div>
         <div>
           <h3>原生、轻量、本地</h3>
-          <p>Rust 编写，无 Electron 外壳；GPU 预览 + 硬件编码，导出多线程并行调色。素材与工程只落在本机 <code>%APPDATA%\\Chroma</code>，不上传云端，适合不方便外发的素材。</p>
+          <p>Rust 编写，无 Electron 外壳；GPU 预览 + 硬件编码，导出多线程并行调色。素材与工程只落在本机 <code>%APPDATA%\Ycolor</code>（首次启动会自动迁移旧版数据），不上传云端，适合不方便外发的素材。</p>
         </div>
       </div>
 
@@ -866,11 +1034,6 @@
       <div class="limit reveal">
         <h3>没有音频波形与录音</h3>
         <p>音频轨可以调音量、淡入淡出与变速，但没有波形显示，卡点剪辑要靠听；也不支持旁白录制。</p>
-      </div>
-
-      <div class="limit reveal">
-        <h3>轨道数量写死</h3>
-        <p>固定 4 条视频轨 + 2 条音频轨（<code>MAX_TRACKS</code> / <code>AUDIO_TRACKS</code>），不能动态增删。复杂多轨工程需要提前规划轨道分配。</p>
       </div>
 
       <div class="limit reveal">
@@ -915,7 +1078,7 @@
     <div class="sec-head reveal">
       <span class="sec-tag">Positioning</span>
       <h2>它在市场里的位置</h2>
-      <p>不和剪映比模板数量，也不和达芬奇比工业流程。Chroma 的差异化是「简单操作 + 可信颜色 + 本地轻量」。</p>
+      <p>不和剪映比模板数量，也不和达芬奇比工业流程。Ycolor 的差异化是「简单操作 + 可信颜色 + 本地轻量」。</p>
     </div>
 
     <div class="table-wrap reveal">
@@ -923,7 +1086,7 @@
         <thead>
           <tr>
             <th>维度</th>
-            <th>Chroma 剪辑</th>
+            <th>Ycolor</th>
             <th>剪映 / 消费级剪辑</th>
             <th>达芬奇 / 工业级调色</th>
           </tr>
@@ -1087,30 +1250,76 @@
     </div>
   </section>
 
+  <!-- 获取 / 下载 -->
+  <section id="get" class="tight">
+    <div class="sec-head reveal">
+      <span class="sec-tag">Get Ycolor</span>
+      <h2>下载与源码</h2>
+      <p>Windows 安装包直接下载；源码、Issue 与版本发布都在 GitHub。</p>
+    </div>
+
+    <div class="grid g2">
+      <div class="card reveal">
+        <h3><span class="icon">↓</span>Windows 安装包</h3>
+        <p>下载 <code>YcolorSetup.exe</code>，双击安装。安装包内嵌运行所需的 FFmpeg，可选择安装位置与项目目录，并自动创建桌面 / 开始菜单快捷方式。</p>
+        <p style="margin-top:14px">
+          <a class="btn primary" href="https://github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe">下载 YcolorSetup.exe ↓</a>
+        </p>
+        <p style="margin-top:14px;word-break:break-all;font-size:12.5px;color:var(--dim)">
+          直链：<a href="https://github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe" style="color:var(--mute)">github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe</a>
+        </p>
+      </div>
+
+      <div class="card blue reveal">
+        <h3><span class="icon">⌥</span>GitHub 开源仓库</h3>
+        <p>完整源码、提交历史、Issue 与 Release 页面。使用中遇到问题或有功能建议，欢迎在仓库里反馈。</p>
+        <p style="margin-top:14px">
+          <a class="btn ghost" href="https://github.com/bilibilixiaoyanjun/Ycolor" target="_blank" rel="noopener">打开 Ycolor 仓库 →</a>
+        </p>
+        <p style="margin-top:14px;word-break:break-all;font-size:12.5px;color:var(--dim)">
+          仓库：<a href="https://github.com/bilibilixiaoyanjun/Ycolor" target="_blank" rel="noopener" style="color:var(--mute)">github.com/bilibilixiaoyanjun/Ycolor</a>
+        </p>
+      </div>
+    </div>
+
+    <p class="pipeline-note reveal" style="margin-top:20px">
+      运行要求：Windows；支持 wgpu 的显卡（不可用时回退 CPU）。安装版已内嵌 <code>ffmpeg.exe</code> / <code>ffprobe.exe</code>；
+      从源码构建时需要自备 FFmpeg（含 <code>libx264</code> / <code>libx265</code> / <code>prores_ks</code>），
+      放到程序目录的 <code>tools/</code> 下或设置环境变量 <code>YCOLOR_FFMPEG_DIR</code>。
+      H.265 与 4:4:4 成片需要系统解码组件或第三方播放器。
+    </p>
+  </section>
+
   <!-- 结尾 -->
   <section class="tight">
     <div class="final reveal">
       <h2>不是功能最多的剪辑器，<br />而是颜色最可信的那个</h2>
-      <p>如果你认同「先调对，再剪好」，Chroma 的取舍就是为你做的。它现在还不完整，但色彩管线与导出规格已经是认真的。</p>
-      <a class="btn primary" href="#specs">查看导出规格</a>
+      <p>如果你认同「先调对，再剪好」，Ycolor 的取舍就是为你做的。它现在还不完整，但色彩管线与导出规格已经是认真的。</p>
+      <a class="btn primary" href="https://github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe">下载 Windows 版 ↓</a>
+      <a class="btn ghost" href="https://github.com/bilibilixiaoyanjun/Ycolor" target="_blank" rel="noopener" style="margin-left:10px">GitHub 仓库</a>
     </div>
   </section>
 
   <footer>
     <div class="foot-grid">
       <div>
-        <b>Chroma 剪辑</b>
+        <b>Ycolor</b>
         <span>Windows 桌面视频剪辑 · 多轨时间轴 + 专业调色</span>
         <span>Rust / egui / wgpu / OpenColorIO / FFmpeg</span>
       </div>
       <div>
         <b>运行要求</b>
         <span>Windows · 支持 wgpu 的显卡（可回退 CPU）</span>
-        <span>自备 FFmpeg（含 libx264 / libx265 / prores_ks）</span>
+        <span>安装版内嵌 FFmpeg；源码构建需自备</span>
+      </div>
+      <div>
+        <b>获取</b>
+        <span><a href="https://github.com/bilibilixiaoyanjun/Ycolor/releases/download/video-editing/YcolorSetup.exe">下载 YcolorSetup.exe</a></span>
+        <span><a href="https://github.com/bilibilixiaoyanjun/Ycolor" target="_blank" rel="noopener">GitHub 开源仓库</a></span>
       </div>
       <div>
         <b>数据位置</b>
-        <span>素材与工程：<code>%APPDATA%\Chroma\projects\</code></span>
+        <span>素材与工程：<code>%APPDATA%\Ycolor\projects\</code>（旧版数据首次启动自动迁移）</span>
         <span>全部本地处理，不上传云端</span>
       </div>
     </div>

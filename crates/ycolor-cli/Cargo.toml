@@ -1,0 +1,12 @@
+[package]
+name = "ycolor-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "命令行调色验证工具：把 Lr 参数作用到 PPM 上，用于双端渲染对齐"
+
+[dependencies]
+ycolor-color = { path = "../ycolor-color" }
+ycolor-gpu = { path = "../ycolor-gpu" }
+ycolor-ui = { path = "../ycolor-ui" }
+serde_json = { workspace = true }

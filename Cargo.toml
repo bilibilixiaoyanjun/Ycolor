@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/chroma-color",
-    "crates/chroma-gpu",
-    "crates/chroma-ui",
-    "crates/chroma-cli",
-    "crates/chroma-media",
-    "crates/chroma-app",
-    "crates/chroma-android",
-    "crates/chroma-setup",
+    "crates/ycolor-color",
+    "crates/ycolor-gpu",
+    "crates/ycolor-ui",
+    "crates/ycolor-cli",
+    "crates/ycolor-media",
+    "crates/ycolor-app",
+    "crates/ycolor-android",
+    "crates/ycolor-setup",
 ]
 
 [workspace.package]

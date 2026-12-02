@@ -5,17 +5,17 @@ plugins {
 }
 
 android {
-    namespace = "com.chroma.app"
+    namespace = "com.ycolor.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.chroma.app"
+        applicationId = "com.ycolor.app"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
 
-        // 调色内核（libchroma_android.so）预编译进 jniLibs：
+        // 调色内核（libycolor_android.so）预编译进 jniLibs：
         // arm64-v8a 覆盖真机，x86_64 覆盖模拟器。
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

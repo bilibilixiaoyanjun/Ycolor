@@ -526,92 +526,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
-name = "chroma-android"
-version = "0.1.0"
-dependencies = [
- "chroma-color",
- "jni 0.21.1",
- "serde_json",
-]
-
-[[package]]
-name = "chroma-app"
-version = "0.1.0"
-dependencies = [
- "chroma-color",
- "chroma-gpu",
- "chroma-media",
- "chroma-ui",
- "eframe",
- "image",
- "raw-window-handle",
- "rfd",
- "rodio",
- "serde",
- "serde_json",
- "wgpu",
-]
-
-[[package]]
-name = "chroma-cli"
-version = "0.1.0"
-dependencies = [
- "chroma-color",
- "chroma-gpu",
- "chroma-ui",
- "serde_json",
-]
-
-[[package]]
-name = "chroma-color"
-version = "0.1.0"
-dependencies = [
- "opencolorio-rs",
- "rayon",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "chroma-gpu"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "chroma-color",
- "pollster 0.3.0",
- "wgpu",
-]
-
-[[package]]
-name = "chroma-media"
-version = "0.1.0"
-dependencies = [
- "chroma-color",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "chroma-setup"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "flate2",
- "image",
- "rfd",
- "serde_json",
-]
-
-[[package]]
-name = "chroma-ui"
-version = "0.1.0"
-dependencies = [
- "chroma-color",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4030,6 +3944,94 @@ name = "xxhash-rust"
 version = "0.8.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
+
+[[package]]
+name = "ycolor-android"
+version = "0.1.0"
+dependencies = [
+ "jni 0.21.1",
+ "serde_json",
+ "ycolor-color",
+]
+
+[[package]]
+name = "ycolor-app"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "eframe",
+ "image",
+ "raw-window-handle",
+ "rfd",
+ "rodio",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "ycolor-color",
+ "ycolor-gpu",
+ "ycolor-media",
+ "ycolor-ui",
+]
+
+[[package]]
+name = "ycolor-cli"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ycolor-color",
+ "ycolor-gpu",
+ "ycolor-ui",
+]
+
+[[package]]
+name = "ycolor-color"
+version = "0.1.0"
+dependencies = [
+ "opencolorio-rs",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ycolor-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster 0.3.0",
+ "wgpu",
+ "ycolor-color",
+]
+
+[[package]]
+name = "ycolor-media"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "serde",
+ "serde_json",
+ "ycolor-color",
+]
+
+[[package]]
+name = "ycolor-setup"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "flate2",
+ "image",
+ "rfd",
+ "serde_json",
+]
+
+[[package]]
+name = "ycolor-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ycolor-color",
+]
 
 [[package]]
 name = "yoke"

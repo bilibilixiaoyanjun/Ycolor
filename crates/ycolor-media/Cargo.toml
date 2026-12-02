@@ -1,0 +1,13 @@
+[package]
+name = "ycolor-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "媒体层：FFmpeg 探测/解码/编码，以及视频工程（时间轴）模型"
+
+[dependencies]
+ycolor-color = { path = "../ycolor-color" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# 字幕/文字烧录用（与 egui 同版本，已在依赖树里，不增加体积）。
+ab_glyph = "0.2"

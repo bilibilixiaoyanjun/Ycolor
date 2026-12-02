@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Chroma"
+rootProject.name = "Ycolor"
 include(":app")
