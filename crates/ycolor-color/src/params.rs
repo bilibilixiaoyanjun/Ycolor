@@ -45,8 +45,32 @@ impl Default for GradeParams {
     }
 }
 
+impl GradeParams {
+    /// 把每个蒙版的跟踪路径解析成 `time` 时刻的位移（就地平移蒙版）。
+    ///
+    /// 渲染前调用一次即可：CPU 与 GPU 都直接使用解析后的蒙版形状，
+    /// 管线内部不必再感知时间轴。
+    pub fn resolve_mask_tracks(&mut self, time: Option<f64>) {
+        let Some(t) = time else {
+            return;
+        };
+        for adj in &mut self.local {
+            if !adj.enabled {
+                continue;
+            }
+            let Some(track) = adj.track.as_ref().filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            let (dx, dy) = track.offset_at(t);
+            if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+                continue;
+            }
+            adj.mask = adj.mask.translated(dx, dy);
+        }
+    }
+}
+
 /// 外部 LUT：`.cube` 文件路径 + 强度。
-///
 /// 只保存路径与显示名，LUT 数据本身由 UI 载入后随渲染管线传入，
 /// 这样工程文件仍然轻量、可跨平台打开。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -312,6 +336,56 @@ pub struct Effects {
     pub vignette_highlights: f32,
 }
 
+/// 蒙版跟踪的一个采样点。
+///
+/// `t` 的时间基准与蒙版的时间节点一致：片段级蒙版是片段内秒数，
+/// 工程级蒙版是时间轴秒数；`dx` / `dy` 是相对蒙版初始位置的归一化位移。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TrackPoint {
+    pub t: f64,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// 蒙版跟踪路径：按时间排序的位移采样，渲染时线性插值。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MaskTrack {
+    pub points: Vec<TrackPoint>,
+}
+
+impl MaskTrack {
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// 取 `t` 时刻的位移；超出两端时保持首尾值。
+    pub fn offset_at(&self, t: f64) -> (f32, f32) {
+        if self.points.is_empty() {
+            return (0.0, 0.0);
+        }
+        let first = self.points[0];
+        if t <= first.t {
+            return (first.dx, first.dy);
+        }
+        for pair in self.points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if t <= b.t {
+                let span = b.t - a.t;
+                let k = if span.abs() < 1e-9 {
+                    0.0
+                } else {
+                    ((t - a.t) / span).clamp(0.0, 1.0) as f32
+                };
+                return (a.dx + (b.dx - a.dx) * k, a.dy + (b.dy - a.dy) * k);
+            }
+        }
+        let last = *self.points.last().unwrap();
+        (last.dx, last.dy)
+    }
+}
+
 /// 局部调整：蒙版 + 一组只作用于该蒙版的修正量。
 ///
 /// 每个蒙版带自己的生效时间区间，因此可以做成「时间节点蒙版」：
@@ -327,6 +401,8 @@ pub struct LocalAdjustment {
     pub end: f64,
     pub mask: Mask,
     pub correction: Correction,
+    /// 跟踪路径：有值时蒙版随片段内容平移。
+    pub track: Option<MaskTrack>,
 }
 
 impl Default for LocalAdjustment {
@@ -338,6 +414,7 @@ impl Default for LocalAdjustment {
             end: 0.0,
             mask: Mask::default(),
             correction: Correction::default(),
+            track: None,
         }
     }
 }
@@ -408,6 +485,73 @@ impl Correction {
             dehaze: b.dehaze,
             saturation: b.saturation,
             sharpness: 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_offset_interpolates_and_clamps() {
+        let track = MaskTrack {
+            points: vec![
+                TrackPoint {
+                    t: 1.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                },
+                TrackPoint {
+                    t: 3.0,
+                    dx: 0.2,
+                    dy: -0.1,
+                },
+            ],
+        };
+        assert_eq!(track.offset_at(0.0), (0.0, 0.0));
+        let (dx, dy) = track.offset_at(2.0);
+        assert!((dx - 0.1).abs() < 1e-6);
+        assert!((dy + 0.05).abs() < 1e-6);
+        assert_eq!(track.offset_at(10.0), (0.2, -0.1));
+    }
+
+    #[test]
+    fn resolve_mask_tracks_shifts_mask() {
+        let mut p = GradeParams::default();
+        p.local.push(LocalAdjustment {
+            mask: Mask::Radial {
+                cx: 0.5,
+                cy: 0.5,
+                rx: 0.2,
+                ry: 0.2,
+                angle_deg: 0.0,
+                feather: 0.5,
+                invert: false,
+            },
+            track: Some(MaskTrack {
+                points: vec![
+                    TrackPoint {
+                        t: 0.0,
+                        dx: 0.0,
+                        dy: 0.0,
+                    },
+                    TrackPoint {
+                        t: 2.0,
+                        dx: 0.2,
+                        dy: 0.1,
+                    },
+                ],
+            }),
+            ..Default::default()
+        });
+        p.resolve_mask_tracks(Some(1.0));
+        match &p.local[0].mask {
+            Mask::Radial { cx, cy, .. } => {
+                assert!((cx - 0.6).abs() < 1e-6);
+                assert!((cy - 0.55).abs() < 1e-6);
+            }
+            _ => panic!("蒙版类型应保持不变"),
         }
     }
 }

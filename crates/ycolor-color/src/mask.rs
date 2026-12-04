@@ -107,6 +107,56 @@ impl Mask {
         }
     }
 
+    /// 平移到新位置（跟踪用），`dx` / `dy` 是归一化画面比例。
+    ///
+    /// 栅格蒙版没有矢量形状，原样返回；跟踪目前只作用于线性 / 径向 / 画笔。
+    pub fn translated(&self, dx: f32, dy: f32) -> Mask {
+        match self {
+            Mask::Linear {
+                x0,
+                y0,
+                x1,
+                y1,
+                invert,
+            } => Mask::Linear {
+                x0: x0 + dx,
+                y0: y0 + dy,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                invert: *invert,
+            },
+            Mask::Radial {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle_deg,
+                feather,
+                invert,
+            } => Mask::Radial {
+                cx: cx + dx,
+                cy: cy + dy,
+                rx: *rx,
+                ry: *ry,
+                angle_deg: *angle_deg,
+                feather: *feather,
+                invert: *invert,
+            },
+            Mask::Brush { dabs, invert } => Mask::Brush {
+                dabs: dabs
+                    .iter()
+                    .map(|d| Dab {
+                        x: d.x + dx,
+                        y: d.y + dy,
+                        ..*d
+                    })
+                    .collect(),
+                invert: *invert,
+            },
+            Mask::Raster { .. } => self.clone(),
+        }
+    }
+
     fn raw_alpha(&self, u: f32, v: f32, aspect: f32) -> f32 {
         match self {
             Mask::Linear { x0, y0, x1, y1, .. } => {
@@ -303,4 +353,33 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     }
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translated_moves_geometry_and_keeps_invert() {
+        let m = Mask::Radial {
+            cx: 0.5,
+            cy: 0.5,
+            rx: 0.2,
+            ry: 0.3,
+            angle_deg: 10.0,
+            feather: 0.5,
+            invert: true,
+        };
+        match m.translated(0.1, -0.2) {
+            Mask::Radial {
+                cx, cy, rx, ry, ..
+            } => {
+                assert!((cx - 0.6).abs() < 1e-6);
+                assert!((cy - 0.3).abs() < 1e-6);
+                assert!((rx - 0.2).abs() < 1e-6 && (ry - 0.3).abs() < 1e-6);
+            }
+            _ => panic!("类型应保持不变"),
+        }
+        assert!(m.translated(0.1, 0.0).invert());
+    }
 }

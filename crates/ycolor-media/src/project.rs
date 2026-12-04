@@ -168,11 +168,13 @@ pub struct Clip {
     ///
     /// 分离音频时每个声道生成一条音频片段，各自带一个声道序号。
     pub channel: Option<u32>,
-    /// 片段级调色（第一级）。工程级调色仍由 `Project::params` 负责，两级按顺序叠加。
-    ///
-    /// 只使用 basic / hsl / curve / grading / detail / effects 这些「创作」字段；
-    /// 几何、LUT、色彩管理和蒙版属于工程级，渲染时会被清零。
+    /// 旧版单级片段调色。打开工程时会迁移成 `nodes` 里的第一个节点，
+    /// 新代码只从节点链读取调色参数（保留字段是为了兼容旧工程 JSON）。
     pub grade: GradeParams,
+    /// 调色节点链：按数组顺序串联，全部节点应用完再套工程级调色。
+    ///
+    /// 每个节点都有自己的参数、开关与蒙版；恒等或停用的节点会被跳过。
+    pub nodes: Vec<GradeNode>,
 }
 
 impl Default for Clip {
@@ -205,6 +207,7 @@ impl Default for Clip {
             local: Vec::new(),
             channel: None,
             grade: GradeParams::default(),
+            nodes: Vec::new(),
         }
     }
 }
@@ -265,7 +268,32 @@ impl Clip {
         g.lut = Default::default();
         g.color = Default::default();
         g.local = self.local.clone();
-        Some((g, time.map(|t| (t - self.start_s).max(0.0))))
+        // 旧版单级调色也支持蒙版跟踪。
+        let local_time = time.map(|t| (t - self.start_s).max(0.0));
+        g.resolve_mask_tracks(local_time);
+        Some((g, local_time))
+    }
+
+    /// 片段的有效调色链：旧版单级调色（若还在）在前，节点按数组顺序在后。
+    ///
+    /// 返回值里每个元素都是一整趟调色，预览与导出按同样顺序执行。
+    pub fn grade_passes(&self, time: Option<f64>) -> Vec<(GradeParams, Option<f64>)> {
+        let mut out = Vec::new();
+        if let Some(p) = self.clip_grade_at(time) {
+            out.push(p);
+        }
+        for node in &self.nodes {
+            if let Some(p) = node.params_at(self.start_s, time) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// 是否有任何会产生渲染的节点（用于预览决定是否走多趟路径）。
+    pub fn has_grade_passes(&self) -> bool {
+        self.grade != GradeParams::default()
+            || self.nodes.iter().any(|n| n.is_active())
     }
 
     /// 素材文件名（不含目录），用于时间轴显示。
@@ -423,6 +451,58 @@ impl TextItem {
     }
 }
 
+/// 一个调色节点：参数容器，按 [`Clip::nodes`] 的顺序串联渲染。
+///
+/// 节点只承载「创作」类参数（basic / hsl / curve / grading / detail / effects / local），
+/// 几何、LUT 与色彩管理仍由工程级统一负责，避免每个节点重复裁切和色彩解码。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GradeNode {
+    pub id: u64,
+    /// 显示名，重命名只影响界面。
+    pub name: String,
+    /// 停用后整趟跳过，便于对比前后效果。
+    pub enabled: bool,
+    pub grade: GradeParams,
+}
+
+impl Default for GradeNode {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: "节点".to_string(),
+            enabled: true,
+            grade: GradeParams::default(),
+        }
+    }
+}
+
+impl GradeNode {
+    /// 该节点是否会产生一趟渲染：停用或参数恒等时跳过。
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.grade != GradeParams::default()
+    }
+
+    /// 节点渲染参数：清零工程级字段，蒙版时间换算成片段内秒数。
+    pub fn params_at(
+        &self,
+        clip_start: f64,
+        time: Option<f64>,
+    ) -> Option<(GradeParams, Option<f64>)> {
+        if !self.is_active() {
+            return None;
+        }
+        let mut g = self.grade.clone();
+        g.geometry = Default::default();
+        g.lut = Default::default();
+        g.color = Default::default();
+        // 跟踪路径按片段内时间解析成当前帧的蒙版形状。
+        let local_time = time.map(|t| (t - clip_start).max(0.0));
+        g.resolve_mask_tracks(local_time);
+        Some((g, local_time))
+    }
+}
+
 /// 工程。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -443,6 +523,8 @@ pub struct Project {
     pub next_text_id: u64,
     /// 轨道 id 分配游标。
     pub next_track_id: u64,
+    /// 调色节点 id 分配游标。
+    pub next_node_id: u64,
     pub params: GradeParams,
 }
 
@@ -455,6 +537,7 @@ impl Default for Project {
             height: 720,
             fps: 30.0,
             next_track_id: tracks.len() as u64 + 1,
+            next_node_id: 1,
             tracks,
             clips: Vec::new(),
             texts: Vec::new(),
@@ -853,6 +936,50 @@ impl Project {
         id
     }
 
+    /// 分配一个未被占用的调色节点 id。
+    pub fn alloc_node_id(&mut self) -> u64 {
+        let mut id = self.next_node_id.max(1);
+        while self
+            .clips
+            .iter()
+            .any(|c| c.nodes.iter().any(|n| n.id == id))
+        {
+            id += 1;
+        }
+        self.next_node_id = id + 1;
+        id
+    }
+
+    /// 把旧版的单级「片段调色」迁移成节点链的第一个节点（幂等）。
+    ///
+    /// 节点化之后预览与导出只走 `Clip::nodes` 一条路径；旧工程的
+    /// `Clip::grade` 与 `Clip::local` 在这里并入首节点，渲染结果不变。
+    pub fn migrate_grade_nodes(&mut self) {
+        let mut next = self.next_node_id.max(1);
+        for clip in &mut self.clips {
+            if clip.grade == GradeParams::default() {
+                continue;
+            }
+            let mut grade = std::mem::take(&mut clip.grade);
+            grade.geometry = Default::default();
+            grade.lut = Default::default();
+            grade.color = Default::default();
+            if !clip.local.is_empty() {
+                // 旧片段蒙版本来就只作用于这一段，并进迁移后的节点。
+                grade.local = std::mem::take(&mut clip.local);
+            }
+            let node = GradeNode {
+                id: next,
+                name: "片段调色".to_string(),
+                enabled: true,
+                grade,
+            };
+            next += 1;
+            clip.nodes.insert(0, node);
+        }
+        self.next_node_id = next;
+    }
+
     /// 字幕层数（至少 1；没有字幕时也算 1 层，方便放置第一条）。
     pub fn text_track_count(&self) -> usize {
         self.texts
@@ -1189,6 +1316,7 @@ mod tests {
             local: Vec::new(),
             channel: None,
             grade: GradeParams::default(),
+            nodes: Vec::new(),
         }
     }
 
@@ -1496,6 +1624,109 @@ mod tests {
             g.geometry.is_identity() && g.lut.is_identity(),
             "几何与 LUT 归工程级，片段级必须清零"
         );
+    }
+
+    /// 旧工程的单级片段调色要迁移成第一个节点，且迁移是幂等的。
+    #[test]
+    fn migrate_grade_turns_legacy_grade_into_node() {
+        let mut clip = placed(0, 0.0, 0.0, 2.0);
+        clip.grade.basic.exposure = 1.0;
+        clip.grade.geometry.aspect.preset = 1;
+        clip.local.push(ycolor_color::LocalAdjustment::default());
+        let mut p = Project {
+            clips: vec![clip],
+            ..Default::default()
+        };
+
+        p.migrate_grade_nodes();
+
+        let c = &p.clips[0];
+        assert_eq!(c.grade, GradeParams::default(), "旧字段迁移后要清空");
+        assert!(c.local.is_empty(), "旧蒙版并进节点");
+        assert_eq!(c.nodes.len(), 1);
+        let n = &c.nodes[0];
+        assert!(n.enabled);
+        assert_eq!(n.grade.basic.exposure, 1.0);
+        assert!(n.grade.geometry.is_identity(), "几何归工程级");
+        assert_eq!(n.grade.local.len(), 1);
+
+        // 再跑一次不应重复添加，也不应继续消耗 id。
+        let next = p.next_node_id;
+        p.migrate_grade_nodes();
+        assert_eq!(p.clips[0].nodes.len(), 1);
+        assert_eq!(p.next_node_id, next);
+    }
+
+    /// 节点链按数组顺序生效：停用或恒等的节点会被跳过。
+    #[test]
+    fn grade_passes_follow_node_order() {
+        let mut clip = placed(0, 0.0, 0.0, 4.0);
+        let mut first = GradeNode::default();
+        first.id = 1;
+        first.grade.basic.exposure = 0.1;
+        let mut disabled = GradeNode::default();
+        disabled.id = 2;
+        disabled.enabled = false;
+        disabled.grade.basic.exposure = 0.2;
+        let mut third = GradeNode::default();
+        third.id = 3;
+        third.grade.basic.exposure = 0.3;
+        clip.nodes = vec![first, disabled, third];
+
+        let passes = clip.grade_passes(None);
+        assert_eq!(passes.len(), 2, "停用节点不产生渲染");
+        assert_eq!(passes[0].0.basic.exposure, 0.1);
+        assert_eq!(passes[1].0.basic.exposure, 0.3);
+        assert!(clip.has_grade_passes());
+
+        // 空 JSON 读出来的片段没有任何节点，行为与旧版一致。
+        let old: Clip = serde_json::from_str("{}").unwrap();
+        assert!(old.nodes.is_empty());
+        assert!(!old.has_grade_passes());
+    }
+
+    /// 节点蒙版的跟踪路径要按片段内时间解析成当前帧的蒙版形状。
+    #[test]
+    fn node_mask_track_shifts_at_time() {
+        let mut clip = placed(0, 0.0, 0.0, 4.0);
+        let mut node = GradeNode::default();
+        node.id = 1;
+        node.grade.local.push(ycolor_color::LocalAdjustment {
+            mask: ycolor_color::mask::Mask::Radial {
+                cx: 0.5,
+                cy: 0.5,
+                rx: 0.2,
+                ry: 0.2,
+                angle_deg: 0.0,
+                feather: 0.5,
+                invert: false,
+            },
+            track: Some(ycolor_color::params::MaskTrack {
+                points: vec![
+                    ycolor_color::params::TrackPoint {
+                        t: 0.0,
+                        dx: 0.0,
+                        dy: 0.0,
+                    },
+                    ycolor_color::params::TrackPoint {
+                        t: 2.0,
+                        dx: 0.2,
+                        dy: 0.0,
+                    },
+                ],
+            }),
+            ..Default::default()
+        });
+        clip.nodes.push(node);
+
+        let passes = clip.grade_passes(Some(1.0));
+        assert_eq!(passes.len(), 1);
+        match &passes[0].0.local[0].mask {
+            ycolor_color::mask::Mask::Radial { cx, .. } => {
+                assert!((cx - 0.6).abs() < 1e-6, "1 秒处应插值到 0.6，实际 {cx}");
+            }
+            _ => panic!("蒙版类型应保持不变"),
+        }
     }
 
     /// 导出帧率要按「源帧率 × 变速倍率」折算，慢放素材不能按源帧率重复导出。

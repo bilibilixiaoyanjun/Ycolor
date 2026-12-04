@@ -22,6 +22,7 @@ use serde_json::Value;
 
 pub mod project;
 pub mod text;
+pub mod track;
 pub use project::{Clip, Project, TextItem};
 
 /// 素材基本信息。

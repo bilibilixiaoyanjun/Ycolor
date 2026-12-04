@@ -570,6 +570,25 @@ struct SharpFrameJob {
     rx: Receiver<Option<Vec<u8>>>,
 }
 
+/// 命中的跟踪任务目标：用稳定 id 定位，期间分割/删除也不会套错对象。
+struct TrackTarget {
+    clip_id: u64,
+    node_id: u64,
+    mask: usize,
+}
+
+enum TrackMsg {
+    Progress(f32),
+    Done(Result<Vec<ycolor_color::params::TrackPoint>, String>),
+}
+
+/// 正在后台跑的蒙版跟踪。
+struct TrackJob {
+    rx: Receiver<TrackMsg>,
+    target: TrackTarget,
+    cancel: Arc<AtomicBool>,
+}
+
 /// 命中测试：`pos` 落在哪条轨道的哪个片段上（同轨不重叠，直接按轨道找）。
 /// 轨道显示名：音频 A1、视频 V1。
 fn track_name(audio: bool, track: usize) -> String {
@@ -863,7 +882,7 @@ enum ToolPage {
 const RAIL_ITEMS: [(ToolPage, &str); 14] = [
     (ToolPage::Clip, "剪辑"),
     (ToolPage::Text, "字幕"),
-    (ToolPage::ClipGrade, "片段色"),
+    (ToolPage::ClipGrade, "节点"),
     (ToolPage::Light, "亮度"),
     (ToolPage::Color, "颜色"),
     (ToolPage::Effects, "效果"),
@@ -1323,6 +1342,13 @@ struct YcolorApp {
     effect_tab: usize,
     /// 片段调色页的子标签（基本 / 颜色 / 效果 / 细节）。
     clip_grade_tab: usize,
+    /// 片段调色页当前选中的节点下标。
+    node_sel: usize,
+    /// 节点蒙版页当前选中的蒙版下标。
+    node_mask_sel: usize,
+    /// 正在后台跑的蒙版跟踪。
+    track_job: Option<TrackJob>,
+    mask_track_progress: f32,
     grading_tab: usize,
     curve_channel: usize,
     /// 蒙版页当前选中的局部调整。
@@ -1521,6 +1547,10 @@ impl YcolorApp {
             hsl_band: 0,
             effect_tab: 0,
             clip_grade_tab: 0,
+            node_sel: 0,
+            node_mask_sel: 0,
+            track_job: None,
+            mask_track_progress: 0.0,
             grading_tab: 0,
             curve_channel: 0,
             text_sel: None,
@@ -2014,10 +2044,10 @@ impl YcolorApp {
             }
         };
         let (params, mask_time) = self.clip_params(Some(index), Some(self.playhead));
-        let clip_grade = self.clip_grade_layers(Some(index), Some(self.playhead));
+        let clip_grades = self.clip_grade_passes(Some(index), Some(self.playhead));
         let img = render_image_layered(
             &src,
-            clip_grade.as_ref().map(|(g, t)| (g, *t)),
+            &clip_grades,
             &params,
             &self.gpu,
             self.use_gpu,
@@ -2407,9 +2437,9 @@ impl YcolorApp {
         let Some(c) = clip.and_then(|i| self.project.clips.get(i)) else {
             return (self.params.clone(), time);
         };
-        // 片段带自己的调色时，工程级这一趟保持工程自己的蒙版：
-        // 片段蒙版交给片段级那一趟（见 `clip_grade_layers`），避免两级混在一起。
-        if c.grade != GradeParams::default() {
+        // 片段带调色节点时，工程级这一趟保持工程自己的蒙版：
+        // 节点与片段的蒙版都在各自的一趟里处理，避免两级混在一起。
+        if c.grade != GradeParams::default() || !c.nodes.is_empty() {
             return (self.params.clone(), time);
         }
         if c.local.is_empty() {
@@ -2420,14 +2450,15 @@ impl YcolorApp {
         (p, time.map(|t| (t - c.start_s).max(0.0)))
     }
 
-    /// 片段级调色（第一级）：恒等时返回 `None`，此时预览/导出完全不额外渲染。
-    fn clip_grade_layers(
+    /// 片段的有效调色节点链：按顺序执行，全部节点之后再套工程级调色。
+    fn clip_grade_passes(
         &self,
         clip: Option<usize>,
         time: Option<f64>,
-    ) -> Option<(GradeParams, Option<f64>)> {
-        let c = clip.and_then(|i| self.project.clips.get(i))?;
-        c.clip_grade_at(time)
+    ) -> Vec<(GradeParams, Option<f64>)> {
+        clip.and_then(|i| self.project.clips.get(i))
+            .map(|c| c.grade_passes(time))
+            .unwrap_or_default()
     }
 
     fn fast_preview_ok(&self, params: &GradeParams) -> bool {
@@ -2463,10 +2494,23 @@ impl YcolorApp {
     /// 看起来就是「预览糊」。现在大窗口最多解到 1920，小窗口仍保持 1280；
     /// CPU 回退路径逐帧调色吃不消更高分辨率，维持 720。
     fn preview_long_edge(&self) -> u32 {
-        if !self.fast_preview_ok(&self.params) {
+        // 调色节点要逐节点跑多趟 CPU 管线，按 CPU 上限给分辨率。
+        if !self.fast_preview_ok(&self.params) || self.playhead_has_grade_nodes() {
             return VIDEO_PREVIEW_CPU_MAX;
         }
         self.adaptive_long_edge()
+    }
+
+    /// 播放头所在的片段是否带会渲染的调色节点。
+    ///
+    /// 有节点时预览走 CPU 多趟管线，分辨率要按 CPU 上限收，
+    /// 否则 1920 上每帧叠几趟调色会把播放拖成幻灯片。
+    fn playhead_has_grade_nodes(&self) -> bool {
+        self.project
+            .top_clip_at(self.playhead)
+            .and_then(|(i, _)| self.project.clips.get(i))
+            .map(|c| c.has_grade_passes())
+            .unwrap_or(false)
     }
 
     /// 按窗口里播放器画面的物理像素算长边，64 对齐。
@@ -2485,7 +2529,8 @@ impl YcolorApp {
     /// 空间类/细节类效果即使在 GPU 上也要几十毫秒（核显 1080p 去朦胧约 54ms），
     /// 播放时先把长边压到 1280，避免开头几秒明显掉帧；暂停取帧仍是完整分辨率。
     fn stream_long_edge(&self) -> u32 {
-        let heavy = self.heavy_effects();
+        // 调色节点与空间类效果一样，播放时按较低分辨率跑，避免 CPU 多趟管线掉帧。
+        let heavy = self.heavy_effects() || self.playhead_has_grade_nodes();
         let full = if self.fast_preview_ok(&self.params) || self.gpu_playback_ok(&self.params) {
             let edge = self.adaptive_long_edge();
             if heavy {
@@ -3410,6 +3455,120 @@ impl YcolorApp {
         }
     }
 
+    /// 蒙版跟踪任务的进度与结果。
+    fn poll_mask_track(&mut self) {
+        let Some(job) = self.track_job.as_mut() else {
+            return;
+        };
+        let mut done = None;
+        while let Ok(msg) = job.rx.try_recv() {
+            match msg {
+                TrackMsg::Progress(p) => self.mask_track_progress = p,
+                TrackMsg::Done(result) => {
+                    done = Some(result);
+                    break;
+                }
+            }
+        }
+        let Some(result) = done else {
+            return;
+        };
+        let job = self.track_job.take().unwrap();
+        match result {
+            Ok(points) => {
+                let target = job.target;
+                let mut applied = false;
+                if let Some(clip) = self.project.clips.iter_mut().find(|c| c.id == target.clip_id) {
+                    if let Some(node) = clip.nodes.iter_mut().find(|n| n.id == target.node_id) {
+                        if let Some(adj) = node.grade.local.get_mut(target.mask) {
+                            adj.track = Some(ycolor_color::params::MaskTrack {
+                                points: points.clone(),
+                            });
+                            applied = true;
+                        }
+                    }
+                }
+                if applied {
+                    self.status = format!("蒙版跟踪完成：{} 个采样点", points.len());
+                    self.dirty = true;
+                    self.video_tex_key = None;
+                    self.preview_layers_key = None;
+                } else {
+                    self.status = "跟踪完成，但目标节点已被修改".to_string();
+                }
+            }
+            Err(e) => self.status = format!("蒙版跟踪失败：{e}"),
+        }
+    }
+
+    /// 从播放头开始跟踪一个节点蒙版。
+    fn start_mask_track(&mut self, clip_index: usize, node_id: u64, mask_index: usize) {
+        if self.track_job.is_some() {
+            self.status = "上一个跟踪还在进行".to_string();
+            return;
+        }
+        let Some(clip) = self.project.clips.get(clip_index) else {
+            return;
+        };
+        let Some(node) = clip.nodes.iter().find(|n| n.id == node_id) else {
+            return;
+        };
+        let Some(adj) = node.grade.local.get(mask_index) else {
+            return;
+        };
+        let Some(point) = mask_center(&adj.mask) else {
+            self.status = "这个蒙版类型暂不支持跟踪".to_string();
+            return;
+        };
+        let dur = clip.duration().max(0.01);
+        let start_local = (self.playhead - clip.start_s).clamp(0.0, (dur - 0.05).max(0.0));
+        let from = clip.source_time(start_local);
+        if clip.out_s - from < 0.08 {
+            self.status = "播放头太靠近片段结尾，无法跟踪".to_string();
+            return;
+        }
+        let path = PathBuf::from(&clip.path);
+        let source = (clip.width.max(2), clip.height.max(2));
+        let out_s = clip.out_s;
+        let speed = clip.speed.clamp(0.05, 8.0);
+        let fps = clip.fps.clamp(6.0, 20.0);
+        let opts = ycolor_media::track::TrackOptions {
+            start_local,
+            point,
+            fps,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = cancel.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let result = ycolor_media::track::track_point(
+                &path,
+                source,
+                from,
+                out_s,
+                speed,
+                &opts,
+                &cancel_thread,
+                |p| {
+                    let _ = tx_progress.send(TrackMsg::Progress(p));
+                },
+            );
+            let _ = tx.send(TrackMsg::Done(result));
+        });
+        self.track_job = Some(TrackJob {
+            rx,
+            target: TrackTarget {
+                clip_id: clip.id,
+                node_id,
+                mask: mask_index,
+            },
+            cancel,
+        });
+        self.mask_track_progress = 0.0;
+        self.status = "正在跟踪蒙版…".to_string();
+    }
+
     /// 一帧 RGB 调色后上传成预览纹理（缓存取帧和流式播放共用）。
     ///
     /// `clip` 是这一帧所属的片段下标：片段自带蒙版时按它的蒙版渲染。
@@ -3442,13 +3601,13 @@ impl YcolorApp {
         let scopes_on = self.scopes_on();
         // 片段自带蒙版时换成该片段的参数，蒙版时间也换成片段内秒数。
         let (params, mask_time) = self.clip_params(clip, time);
-        // 片段级调色（第一级）：有值时强制走 CPU 两趟渲染，保证顺序正确。
-        let clip_grade = self.clip_grade_layers(clip, time);
+        // 片段调色节点链：有节点时强制走 CPU 多趟渲染，保证节点顺序与蒙版正确。
+        let clip_grades = self.clip_grade_passes(clip, time);
         // GPU 快路径：GPU 能直接算完这组参数（含胶片 LUT，无几何和 OCIO 改动，
         // 蒙版类型也都支持）时，直接让它吃 8bit 帧再吐 8bit，
         // 省掉 CPU 侧的线性化、编码和 RGB→RGBA 扩张（1280 长边一帧要上百毫秒）。
-        // 片段级调色需要两趟渲染，交给下面的 CPU 路径。
-        let fast_ok = self.fast_preview_ok(&params) && clip_grade.is_none();
+        // 节点链需要多趟渲染，交给下面的 CPU 路径。
+        let fast_ok = self.fast_preview_ok(&params) && clip_grades.is_empty();
         if fast_ok {
             // 首选：与 egui 共用 wgpu 设备，调色结果留在显存里直接采样上屏，
             // 连「回读 → Color32 → 再上传纹理」这一圈都省了。
@@ -3460,7 +3619,7 @@ impl YcolorApp {
         }
         // 播放/拖时间轴时：OCIO 输入空间能化成 3×3 矩阵时，整帧调色同样交给 GPU。
         // 这里只跳过锐化/降噪（GPU 未实现），暂停取帧与导出仍是 CPU 完整质量。
-        if !fast_ok && clip_grade.is_none() && (self.playing || self.scrubbing) {
+        if !fast_ok && clip_grades.is_empty() && (self.playing || self.scrubbing) {
             if let Some(matrix) = ycolor_color::ocio::input_matrix(&params.color) {
                 if self.gpu_playback_ok(&params)
                     && self.present_native_frame(ctx, bytes, w, h, mask_time, Some(&matrix), &params)
@@ -3542,7 +3701,7 @@ impl YcolorApp {
         };
         let img = render_image_layered(
             &src,
-            clip_grade.as_ref().map(|(g, t)| (g, *t)),
+            &clip_grades,
             &params,
             &self.gpu,
             self.use_gpu,
@@ -4141,6 +4300,8 @@ impl YcolorApp {
         // 旧版本分割出的左右两段可能还共用一个联动组，打开时先按时间拆开，
         // 否则删一段会连带删掉另一段。
         project.normalize_linked_groups();
+        // 旧工程的单级片段调色迁移成节点链，预览/导出只保留一条渲染路径。
+        project.migrate_grade_nodes();
         self.params = project.params.clone();
         self.project = project;
         self.caches = vec![None; self.project.clips.len()];
@@ -4151,6 +4312,7 @@ impl YcolorApp {
         } else {
             Some(0)
         };
+        self.node_sel = 0;
         self.playhead = 0.0;
         self.playing = false;
         self.play_stream = None;
@@ -5146,22 +5308,22 @@ impl YcolorApp {
             // 导出统一走 CPU 调色：4K 素材在 GPU 上每帧要分配上 GB 的中间纹理，
             // 多线程并发时会把集成显卡的共享显存打满，整台机器卡死在准备阶段。
             let params = project.params.clone();
-            // 导出与预览同一条路径：片段级调色（第一级）→ 工程级（第二级）→ LUT。
+            // 导出与预览同一条路径：各调色节点按顺序 → 工程级 → LUT。
             let grade = |img: &mut Image, t: f64, clip: Option<usize>| {
                 let c = clip.and_then(|i| project.clips.get(i));
-                let clip_grade = c.and_then(|c| c.clip_grade_at(Some(t)));
-                match (clip_grade, c) {
-                    (Some((g, gt)), _) => {
+                let passes = c.map(|c| c.grade_passes(Some(t))).unwrap_or_default();
+                if !passes.is_empty() {
+                    for (g, gt) in passes {
                         ycolor_color::apply_at(img, &g, gt);
-                        ycolor_color::apply_at(img, &params, Some(t));
                     }
+                    ycolor_color::apply_at(img, &params, Some(t));
+                } else if let Some(c) = c.filter(|c| !c.local.is_empty()) {
                     // 旧行为：片段只有蒙版时，把蒙版换到工程参数里、时间换成片段内秒数。
-                    (None, Some(c)) if !c.local.is_empty() => {
-                        let mut p = params.clone();
-                        p.local = c.local.clone();
-                        ycolor_color::apply_at(img, &p, Some((t - c.start_s).max(0.0)));
-                    }
-                    _ => ycolor_color::apply_at(img, &params, Some(t)),
+                    let mut p = params.clone();
+                    p.local = c.local.clone();
+                    ycolor_color::apply_at(img, &p, Some((t - c.start_s).max(0.0)));
+                } else {
+                    ycolor_color::apply_at(img, &params, Some(t));
                 }
                 if let Some(lut) = lut.as_ref() {
                     ycolor_color::lut::apply(img, lut, params.lut.strength);
@@ -6080,26 +6242,35 @@ impl YcolorApp {
         changed
     }
 
-    /// 颜色页：OpenColorIO 色彩管理（输入空间 / 显示器 / 视图）+ Lr 语义的颜色滑块。
-    /// 片段调色页：只改选中视频片段的「第一级」调色。
+    /// 调色节点页：管理选中视频片段的节点链，并编辑当前节点的参数。
     ///
-    /// 与工程级（亮度 / 颜色 / 效果等页面）按顺序叠加：先片段级，再工程级，
-    /// 所以同一组滑块在两级之间能做出「先校正、再统一风格」的效果。
+    /// 节点按列表顺序串联渲染，全部节点之后再套工程级调色。
     fn clip_grade_page(&mut self, ui: &mut eframe::egui::Ui) -> bool {
         use eframe::egui;
 
-        const TABS: [&str; 4] = ["基本", "颜色", "效果", "细节"];
+        const TABS: [&str; 5] = ["基本", "颜色", "效果", "细节", "蒙版"];
+
+        #[derive(Clone, Copy)]
+        enum NodeAction {
+            Select(usize),
+            Toggle(usize),
+            Up(usize),
+            Down(usize),
+            Duplicate(usize),
+            Delete(usize),
+            Add,
+        }
 
         let mut changed = false;
         let Some(index) = self.selected else {
             ui.label(
-                egui::RichText::new("在时间轴上选中一个视频片段，这里给它单独做一级调色。")
+                egui::RichText::new("在时间轴上选中一个视频片段，这里管理它的调色节点链。")
                     .size(11.5)
                     .color(theme::TEXT_MUTE),
             );
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new("工程级调色仍在「亮度 / 颜色 / 效果」等页面，两级按顺序叠加。")
+                egui::RichText::new("工程级调色仍在「亮度 / 颜色 / 效果」等页面，节点链之后应用。")
                     .size(11.0)
                     .color(theme::TEXT_MUTE),
             );
@@ -6123,68 +6294,534 @@ impl YcolorApp {
                 .size(12.0)
                 .color(theme::TEXT_DIM),
         );
-        ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("第一级：片段调色（先于工程级）")
-                .size(11.0)
+            egui::RichText::new("节点按顺序串联，最后再套工程级调色")
+                .size(10.5)
                 .color(theme::TEXT_MUTE),
         );
         ui.add_space(8.0);
 
-        sub_tabs(ui, &TABS, &mut self.clip_grade_tab);
-        ui.add_space(10.0);
+        // 节点列表先取快照，按钮回调只记录动作，避免边遍历边改列表。
+        let rows: Vec<(String, bool)> = self.project.clips[index]
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), n.enabled))
+            .collect();
+        let mut action: Option<NodeAction> = None;
 
-        let tab = self.clip_grade_tab.min(TABS.len() - 1);
-        if let Some(clip) = self.project.clips.get_mut(index) {
-            changed |= match tab {
-                0 => slider_list(ui, &mut clip.grade, LIGHT_KEYS),
-                1 => slider_list(ui, &mut clip.grade, COLOR_KEYS),
-                2 => slider_list(ui, &mut clip.grade, EFFECT_KEYS[0]),
-                _ => slider_list(ui, &mut clip.grade, DETAIL_KEYS),
-            };
+        for (i, (node_name, enabled)) in rows.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut on = *enabled;
+                if ui
+                    .checkbox(&mut on, "")
+                    .on_hover_text("停用后整个节点不参与渲染")
+                    .changed()
+                {
+                    action = Some(NodeAction::Toggle(i));
+                }
+                let selected = self.node_sel == i;
+                let label = format!("{}. {}", i + 1, truncate(node_name, 10));
+                if ui.selectable_label(selected, label).clicked() {
+                    action = Some(NodeAction::Select(i));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("删").on_hover_text("删除节点").clicked() {
+                        action = Some(NodeAction::Delete(i));
+                    }
+                    if ui.small_button("副").on_hover_text("复制节点").clicked() {
+                        action = Some(NodeAction::Duplicate(i));
+                    }
+                    if ui.small_button("↓").clicked() {
+                        action = Some(NodeAction::Down(i));
+                    }
+                    if ui.small_button("↑").clicked() {
+                        action = Some(NodeAction::Up(i));
+                    }
+                });
+            });
+        }
+
+        ui.add_space(4.0);
+        if pill(ui, "＋ 新建节点", false).clicked() {
+            action = Some(NodeAction::Add);
+        }
+
+        // 执行列表动作。
+        let count = self.project.clips[index].nodes.len();
+        match action {
+            Some(NodeAction::Select(i)) => self.node_sel = i,
+            Some(NodeAction::Toggle(i)) => {
+                if let Some(n) = self.project.clips[index].nodes.get_mut(i) {
+                    n.enabled = !n.enabled;
+                }
+                changed = true;
+            }
+            Some(NodeAction::Up(i)) if i > 0 => {
+                self.project.clips[index].nodes.swap(i, i - 1);
+                self.node_sel = i - 1;
+                changed = true;
+            }
+            Some(NodeAction::Down(i)) if i + 1 < count => {
+                self.project.clips[index].nodes.swap(i, i + 1);
+                self.node_sel = i + 1;
+                changed = true;
+            }
+            Some(NodeAction::Duplicate(i)) => {
+                let id = self.project.alloc_node_id();
+                if let Some(mut node) = self.project.clips[index].nodes.get(i).cloned() {
+                    node.id = id;
+                    node.name = format!("{} 副本", node.name);
+                    self.project.clips[index].nodes.insert(i + 1, node);
+                    self.node_sel = i + 1;
+                    changed = true;
+                }
+            }
+            Some(NodeAction::Delete(i)) => {
+                if i < count {
+                    self.project.clips[index].nodes.remove(i);
+                    self.node_sel = self.node_sel.min(count.saturating_sub(2));
+                    changed = true;
+                }
+            }
+            Some(NodeAction::Add) => {
+                let id = self.project.alloc_node_id();
+                let mut node = ycolor_media::project::GradeNode {
+                    id,
+                    name: format!("节点 {}", count + 1),
+                    ..Default::default()
+                };
+                // 第一次加节点时，把旧版片段蒙版并进这个节点，避免蒙版丢失。
+                if count == 0 {
+                    let legacy = std::mem::take(&mut self.project.clips[index].local);
+                    node.grade.local = legacy;
+                }
+                self.project.clips[index].nodes.push(node);
+                self.node_sel = count;
+                changed = true;
+            }
+            _ => {}
         }
 
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
-        let has_grade = self.project.clips[index].clip_grade_at(None).is_some();
-        ui.label(
-            egui::RichText::new(if has_grade {
-                "已启用：这个片段会先应用片段调色，再套工程级调色"
-            } else {
-                "片段调色为中性：不额外渲染，预览与导出行为不变"
-            })
-            .size(11.0)
-            .color(if has_grade {
-                theme::TEXT_DIM
-            } else {
-                theme::TEXT_MUTE
-            }),
-        );
+        let node_count = self.project.clips[index].nodes.len();
+        if node_count == 0 {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("还没有节点。新建后调任意参数即生效；中性节点不额外渲染。")
+                    .size(11.0)
+                    .color(theme::TEXT_MUTE),
+            );
+        } else {
+            self.node_sel = self.node_sel.min(node_count - 1);
+            let sel = self.node_sel;
+            ui.add_space(6.0);
+
+            let mut node_name = self.project.clips[index].nodes[sel].name.clone();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("名称")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTE),
+                );
+                if ui
+                    .add(egui::TextEdit::singleline(&mut node_name).desired_width(150.0))
+                    .changed()
+                {
+                    self.project.clips[index].nodes[sel].name = node_name;
+                    changed = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            sub_tabs(ui, &TABS, &mut self.clip_grade_tab);
+            ui.add_space(8.0);
+
+            let tab = self.clip_grade_tab.min(TABS.len() - 1);
+            if tab == 4 {
+                changed |= self.node_mask_editor(ui, index);
+            } else if let Some(node) = self.project.clips[index].nodes.get_mut(sel) {
+                changed |= match tab {
+                    0 => slider_list(ui, &mut node.grade, LIGHT_KEYS),
+                    1 => slider_list(ui, &mut node.grade, COLOR_KEYS),
+                    2 => slider_list(ui, &mut node.grade, EFFECT_KEYS[0]),
+                    _ => slider_list(ui, &mut node.grade, DETAIL_KEYS),
+                };
+            }
+
+            let active = self.project.clips[index].nodes[sel].is_active();
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(if active {
+                    "此节点会渲染；工程级调色在整条节点链之后应用"
+                } else {
+                    "此节点为中性或已停用，不产生额外渲染"
+                })
+                .size(10.5)
+                .color(if active {
+                    theme::TEXT_DIM
+                } else {
+                    theme::TEXT_MUTE
+                }),
+            );
+        }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if pill(ui, "同步到所有视频片段", false)
-                .on_hover_text("把当前片段的调色复制给时间轴上的每个视频片段")
+                .on_hover_text("把当前片段的整条节点链复制给时间轴上的每个视频片段")
                 .clicked()
             {
-                let g = self.project.clips[index].grade.clone();
+                let chain = self.project.clips[index].nodes.clone();
                 for c in self.project.clips.iter_mut().filter(|c| c.is_video()) {
-                    c.grade = g.clone();
+                    c.nodes = chain.clone();
                 }
-                self.status = "已把片段调色同步到所有视频片段".to_string();
+                self.status = "已把节点链同步到所有视频片段".to_string();
                 self.dirty = true;
                 self.video_tex_key = None;
                 self.preview_layers_key = None;
             }
-            if pill(ui, "清空片段调色", false).clicked() {
-                self.project.clips[index].grade = GradeParams::default();
-                self.status = "已清空片段调色".to_string();
+            if pill(ui, "清空节点链", false).clicked() {
+                self.project.clips[index].nodes.clear();
+                self.node_sel = 0;
+                self.status = "已清空节点链".to_string();
                 self.dirty = true;
                 self.video_tex_key = None;
                 self.preview_layers_key = None;
             }
         });
 
+        if changed {
+            self.dirty = true;
+            self.video_tex_key = None;
+            self.preview_layers_key = None;
+        }
+
+        changed
+    }
+
+    /// 把节点蒙版写回工程（按当前节点下标定位）。
+    fn write_node_masks(&mut self, clip_index: usize, masks: Vec<LocalAdjustment>) {
+        if let Some(clip) = self.project.clips.get_mut(clip_index) {
+            if let Some(node) = clip.nodes.get_mut(self.node_sel) {
+                node.grade.local = masks;
+            }
+        }
+    }
+
+    /// 节点蒙版页：给当前节点加局部蒙版，并支持从播放头开始跟踪。
+    fn node_mask_editor(&mut self, ui: &mut eframe::egui::Ui, clip_index: usize) -> bool {
+        use eframe::egui;
+
+        let Some(clip) = self.project.clips.get(clip_index) else {
+            return false;
+        };
+        let Some(node) = clip.nodes.get(self.node_sel) else {
+            return false;
+        };
+        let node_id = node.id;
+        let mut masks = node.grade.local.clone();
+        let clip_start = clip.start_s;
+        let total = clip.duration().max(0.01);
+        let trackable = !clip.path.is_empty();
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            if pill(ui, "＋ 线性", true).clicked() {
+                let mut adj = LocalAdjustment::default();
+                adj.name = format!("蒙版 {}", masks.len() + 1);
+                adj.mask = Mask::Linear {
+                    x0: 0.5,
+                    y0: 0.0,
+                    x1: 0.5,
+                    y1: 1.0,
+                    invert: false,
+                };
+                masks.push(adj);
+                self.node_mask_sel = masks.len() - 1;
+                changed = true;
+            }
+            if pill(ui, "＋ 径向", true).clicked() {
+                let mut adj = LocalAdjustment::default();
+                adj.name = format!("蒙版 {}", masks.len() + 1);
+                adj.mask = Mask::Radial {
+                    cx: 0.5,
+                    cy: 0.5,
+                    rx: 0.3,
+                    ry: 0.3,
+                    angle_deg: 0.0,
+                    feather: 0.5,
+                    invert: false,
+                };
+                masks.push(adj);
+                self.node_mask_sel = masks.len() - 1;
+                changed = true;
+            }
+            let has = !masks.is_empty();
+            if pill(ui, "删除", has).clicked() && has {
+                let i = self.node_mask_sel.min(masks.len() - 1);
+                masks.remove(i);
+                self.node_mask_sel = i.min(masks.len().saturating_sub(1));
+                changed = true;
+            }
+        });
+
+        if masks.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("节点蒙版只作用于当前节点；新建后调形状与局部调整即可。")
+                    .size(11.0)
+                    .color(theme::TEXT_MUTE),
+            );
+            if changed {
+                self.write_node_masks(clip_index, masks);
+            }
+            return changed;
+        }
+
+        ui.add_space(6.0);
+        for i in 0..masks.len() {
+            let adj = &masks[i];
+            let mut text = format!("{} · {}", adj.name, mask_kind_label(&adj.mask));
+            if adj.track.as_ref().map_or(false, |t| !t.is_empty()) {
+                text.push_str(" · 已跟踪");
+            }
+            if !adj.enabled {
+                text.push_str("（已关）");
+            }
+            let on = self.node_mask_sel == i;
+            if ui
+                .selectable_label(on, egui::RichText::new(text).size(12.5))
+                .clicked()
+            {
+                self.node_mask_sel = i;
+            }
+        }
+
+        let index = self.node_mask_sel.min(masks.len() - 1);
+        self.node_mask_sel = index;
+        let mut adj = masks[index].clone();
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        changed |= ui.checkbox(&mut adj.enabled, "启用该蒙版").changed();
+
+        // 时间节点（片段内秒数）
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("时间节点（片段内秒数）")
+                .size(12.5)
+                .color(theme::TEXT),
+        );
+        let now_local = (self.playhead - clip_start).clamp(0.0, total);
+        ui.horizontal(|ui| {
+            if pill(ui, "入点=播放头", true).clicked() {
+                adj.start = now_local;
+                changed = true;
+            }
+            if pill(ui, "出点=播放头", true).clicked() {
+                adj.set_range(adj.start, now_local);
+                changed = true;
+            }
+            if pill(ui, "整段", true).clicked() {
+                adj.start = 0.0;
+                adj.end = 0.0;
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("入点")
+                    .size(12.0)
+                    .color(theme::TEXT_MUTE),
+            );
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut adj.start)
+                        .speed(0.02)
+                        .range(0.0..=total)
+                        .suffix(" s"),
+                )
+                .changed();
+            ui.label(
+                egui::RichText::new("出点")
+                    .size(12.0)
+                    .color(theme::TEXT_MUTE),
+            );
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut adj.end)
+                        .speed(0.02)
+                        .range(0.0..=total)
+                        .suffix(" s"),
+                )
+                .changed();
+        });
+
+        // 形状
+        ui.add_space(8.0);
+        let radial = matches!(adj.mask, Mask::Radial { .. });
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!radial, egui::RichText::new("线性").size(12.5))
+                .clicked()
+                && radial
+            {
+                adj.mask = Mask::Linear {
+                    x0: 0.5,
+                    y0: 0.0,
+                    x1: 0.5,
+                    y1: 1.0,
+                    invert: false,
+                };
+                changed = true;
+            }
+            if ui
+                .selectable_label(radial, egui::RichText::new("径向").size(12.5))
+                .clicked()
+                && !radial
+            {
+                adj.mask = Mask::Radial {
+                    cx: 0.5,
+                    cy: 0.5,
+                    rx: 0.3,
+                    ry: 0.3,
+                    angle_deg: 0.0,
+                    feather: 0.5,
+                    invert: false,
+                };
+                changed = true;
+            }
+        });
+        match &mut adj.mask {
+            Mask::Linear { x0, y0, x1, y1, .. } => {
+                changed |= slider_row(ui, "起点 X", x0, 0.0, 1.0, 0.01, None);
+                changed |= slider_row(ui, "起点 Y", y0, 0.0, 1.0, 0.01, None);
+                changed |= slider_row(ui, "终点 X", x1, 0.0, 1.0, 0.01, None);
+                changed |= slider_row(ui, "终点 Y", y1, 0.0, 1.0, 0.01, None);
+            }
+            Mask::Radial {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle_deg,
+                feather,
+                ..
+            } => {
+                changed |= slider_row(ui, "中心 X", cx, 0.0, 1.0, 0.01, None);
+                changed |= slider_row(ui, "中心 Y", cy, 0.0, 1.0, 0.01, None);
+                changed |= slider_row(ui, "半径 X", rx, 0.02, 1.5, 0.01, None);
+                changed |= slider_row(ui, "半径 Y", ry, 0.02, 1.5, 0.01, None);
+                changed |= slider_row(ui, "旋转", angle_deg, -180.0, 180.0, 1.0, None);
+                changed |= slider_row(ui, "羽化", feather, 0.0, 1.0, 0.01, None);
+            }
+            Mask::Brush { .. } | Mask::Raster { .. } => {
+                ui.label(
+                    egui::RichText::new("该蒙版形状来自外部，暂不支持在节点里编辑。")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTE),
+                );
+            }
+        }
+        let mut invert = adj.mask.invert();
+        if ui.checkbox(&mut invert, "反向").changed() {
+            changed = true;
+            match &mut adj.mask {
+                Mask::Linear { invert: v, .. }
+                | Mask::Radial { invert: v, .. }
+                | Mask::Brush { invert: v, .. }
+                | Mask::Raster { invert: v, .. } => *v = invert,
+            }
+        }
+
+        // 局部修正
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("局部调整")
+                .size(12.5)
+                .color(theme::TEXT),
+        );
+        let c = &mut adj.correction;
+        changed |= slider_row(ui, "曝光", &mut c.exposure, -5.0, 5.0, 0.05, None);
+        changed |= slider_row(ui, "对比度", &mut c.contrast, -100.0, 100.0, 1.0, None);
+        changed |= slider_row(ui, "高光", &mut c.highlights, -100.0, 100.0, 1.0, None);
+        changed |= slider_row(ui, "阴影", &mut c.shadows, -100.0, 100.0, 1.0, None);
+        changed |= slider_row(ui, "饱和度", &mut c.saturation, -100.0, 100.0, 1.0, None);
+        changed |= slider_row(ui, "清晰度", &mut c.clarity, -100.0, 100.0, 1.0, None);
+
+        // 跟踪
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("跟踪").size(12.5).color(theme::TEXT));
+        let tracked = adj.track.as_ref().map_or(false, |t| !t.is_empty());
+        let supported = trackable
+            && matches!(
+                adj.mask,
+                Mask::Linear { .. } | Mask::Radial { .. } | Mask::Brush { .. }
+            );
+        if self.track_job.is_some() {
+            ui.add(
+                egui::ProgressBar::new(self.mask_track_progress)
+                    .desired_width(ui.available_width())
+                    .text("正在分析画面…"),
+            );
+            if pill(ui, "取消跟踪", true).clicked() {
+                if let Some(job) = &self.track_job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                self.status = "正在取消跟踪…".to_string();
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if pill(ui, "从播放头跟踪", supported)
+                    .on_hover_text("以蒙版中心为起点跟踪到片段结尾，结果会按帧平移蒙版")
+                    .clicked()
+                {
+                    // 先把当前编辑写回，再启动跟踪。
+                    let mut latest = masks.clone();
+                    latest[index] = adj.clone();
+                    if let Some(node) = self.project.clips[clip_index]
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.id == node_id)
+                    {
+                        node.grade.local = latest;
+                    }
+                    self.start_mask_track(clip_index, node_id, index);
+                }
+                if tracked {
+                    if pill(ui, "清除跟踪", true).clicked() {
+                        adj.track = None;
+                        changed = true;
+                    }
+                    let n = adj.track.as_ref().map(|t| t.points.len()).unwrap_or(0);
+                    ui.label(
+                        egui::RichText::new(format!("已跟踪 {n} 个采样点"))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTE),
+                    );
+                }
+            });
+            if !supported {
+                ui.label(
+                    egui::RichText::new("栅格蒙版或没有素材路径的片段暂不支持跟踪。")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTE),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("跟踪从播放头开始，按帧记录蒙版位移；插值为逐帧平滑。")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTE),
+                );
+            }
+        }
+
+        if changed {
+            masks[index] = adj;
+            self.write_node_masks(clip_index, masks);
+        }
         changed
     }
 
@@ -7460,7 +8097,7 @@ impl YcolorApp {
         let list = match self.page {
             // 剪辑 / 字幕页编辑的是片段与文字，不是调色参数，没有可重置的项。
             ToolPage::Clip | ToolPage::Text => return,
-            // 片段调色页重置的是「选中片段的调色」，不走工程参数。
+            // 片段调色页重置的是「当前节点」的参数，不走工程参数。
             ToolPage::ClipGrade => {
                 let Some(index) = self.selected else {
                     self.status = "先选中一个视频片段".to_string();
@@ -7473,11 +8110,18 @@ impl YcolorApp {
                     .map(|c| c.is_video())
                     .unwrap_or(false)
                 {
-                    self.project.clips[index].grade = GradeParams::default();
+                    let sel = self.node_sel;
+                    if let Some(node) = self.project.clips[index].nodes.get_mut(sel) {
+                        node.grade = GradeParams::default();
+                        self.status = "已重置当前节点".to_string();
+                    } else {
+                        // 没有节点时兼容旧版单级调色。
+                        self.project.clips[index].grade = GradeParams::default();
+                        self.status = "已重置片段调色".to_string();
+                    }
                     self.dirty = true;
                     self.video_tex_key = None;
                     self.preview_layers_key = None;
-                    self.status = "已重置片段调色".to_string();
                 }
                 return;
             }
@@ -8669,10 +9313,10 @@ impl YcolorApp {
         let src = pipe.decode(bytes, w, h);
         // 图层也可能带自己的蒙版（片段级），参数按片段取。
         let (params, mask_time) = self.clip_params(Some(clip), time);
-        let clip_grade = self.clip_grade_layers(Some(clip), time);
+        let clip_grades = self.clip_grade_passes(Some(clip), time);
         let img = render_image_layered(
             &src,
-            clip_grade.as_ref().map(|(g, t)| (g, *t)),
+            &clip_grades,
             &params,
             &self.gpu,
             self.use_gpu,
@@ -8720,7 +9364,13 @@ impl YcolorApp {
                 c.in_s.to_bits().hash(&mut hasher);
                 c.start_s.to_bits().hash(&mut hasher);
                 c.speed.to_bits().hash(&mut hasher);
-                // 片段级调色改变后下层纹理也要重算。
+                // 调色节点改变后下层纹理也要重算。
+                c.nodes.len().hash(&mut hasher);
+                for node in &c.nodes {
+                    node.id.hash(&mut hasher);
+                    node.enabled.hash(&mut hasher);
+                    params_hash(&node.grade).hash(&mut hasher);
+                }
                 params_hash(&c.grade).hash(&mut hasher);
             }
         }
@@ -9990,6 +10640,7 @@ impl eframe::App for YcolorApp {
         self.poll_waveforms();
         self.ensure_waveforms(ctx);
         self.poll_export(ctx);
+        self.poll_mask_track();
 
         // 待重解码（裁剪超出缓存范围）。播放中不起新的解码：缓存是给拖动/暂停用的，
         // 先让播放解码独占 CPU，暂停后再补（播放时会一直检查这条队列）。
@@ -10965,7 +11616,7 @@ fn page_title(page: ToolPage) -> &'static str {
     match page {
         ToolPage::Clip => "剪辑",
         ToolPage::Text => "字幕",
-        ToolPage::ClipGrade => "片段调色",
+        ToolPage::ClipGrade => "调色节点",
         ToolPage::Light => "亮度",
         ToolPage::Color => "颜色",
         ToolPage::Effects => "效果",
@@ -11325,12 +11976,12 @@ fn render_image_with(
     img
 }
 
-/// 两级调色的统一渲染：几何（工程级）→ 片段级调色 → 工程级调色 → LUT。
+/// 多级调色的统一渲染：几何（工程级）→ 各调色节点（按顺序）→ 工程级调色 → LUT。
 ///
-/// `clip_grade` 为 `None` 时等价于原来的单级路径（只跑工程参数）。
+/// `clip_grades` 为空时等价于原来的单级路径（只跑工程参数）。
 fn render_image_layered(
     src: &Image,
-    clip_grade: Option<(&GradeParams, Option<f64>)>,
+    clip_grades: &[(GradeParams, Option<f64>)],
     params: &GradeParams,
     gpu: &Option<Gpu>,
     use_gpu: bool,
@@ -11338,11 +11989,11 @@ fn render_image_layered(
     lut: Option<&ycolor_color::lut::Lut>,
     quality: ycolor_color::pipeline::Quality,
 ) -> Image {
-    // 几何只做一次：裁切/比例属于工程级，两级调色都在同一块画布上叠加。
+    // 几何只做一次：裁切/比例属于工程级，所有节点都在同一块画布上叠加。
     let mut img = ycolor_color::geometry::render(src, &params.geometry);
-    if let Some((g, gt)) = clip_grade {
+    for (g, gt) in clip_grades {
         let gpu_ok = use_gpu && g.local.is_empty();
-        grade_image(&mut img, g, gpu, gpu_ok, gt, quality);
+        grade_image(&mut img, g, gpu, gpu_ok, *gt, quality);
     }
     // 工程级：几何已经在上面应用过，这里清零避免重复；LUT 统一最后套一次。
     let mut p = params.clone();
@@ -11396,6 +12047,32 @@ fn fmt_time(t: f64) -> String {
     let m = (t / 60.0).floor() as i64;
     let s = t - m as f64 * 60.0;
     format!("{m:02}:{s:05.2}")
+}
+
+/// 蒙版类型的显示名。
+fn mask_kind_label(mask: &Mask) -> &'static str {
+    match mask {
+        Mask::Linear { .. } => "线性",
+        Mask::Radial { .. } => "径向",
+        Mask::Brush { .. } => "画笔",
+        Mask::Raster { .. } => "栅格",
+    }
+}
+
+/// 蒙版的归一化中心点（跟踪初始点）；栅格蒙版没有几何中心，返回 `None`。
+fn mask_center(mask: &Mask) -> Option<(f32, f32)> {
+    match mask {
+        Mask::Linear { x0, y0, x1, y1, .. } => Some(((x0 + x1) * 0.5, (y0 + y1) * 0.5)),
+        Mask::Radial { cx, cy, .. } => Some((*cx, *cy)),
+        Mask::Brush { dabs, .. } if !dabs.is_empty() => {
+            let n = dabs.len() as f32;
+            Some((
+                dabs.iter().map(|d| d.x).sum::<f32>() / n,
+                dabs.iter().map(|d| d.y).sum::<f32>() / n,
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// 按可用宽度粗略截断文件名，避免文字溢出到相邻片段上。
